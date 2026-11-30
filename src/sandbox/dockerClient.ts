@@ -2,9 +2,9 @@ import type { RuntimeConfig } from "../config/config.js";
 import { spawnLimited } from "../utils/childProcess.js";
 import { buildDockerRunArgs } from "./dockerArgs.js";
 import {
-  isManagedWorkspaceSnapshot,
   prepareWorkspaceSnapshot,
   removeWorkspaceSnapshot,
+  resolveWorkspaceSnapshotPath,
   type WorkspaceSnapshotSummary
 } from "./workspaceSnapshot.js";
 
@@ -74,8 +74,8 @@ export async function stopSandbox(config: RuntimeConfig) {
   if (current.exists && !current.managed) {
     return unmanagedContainerResult(config.sandbox.containerName);
   }
-  const snapshotWorkspacePath = current.workspaceSource && await isManagedWorkspaceSnapshot(current.workspaceSource)
-    ? current.workspaceSource
+  const snapshotWorkspacePath = current.workspaceSource
+    ? await resolveWorkspaceSnapshotPath(current.workspaceSource)
     : undefined;
   if (!current.exists && current.error && /no such (object|container)/i.test(current.error)) {
     return {

@@ -10,10 +10,9 @@ MCP RepoBridge 可以让 ChatGPT 或其他 MCP client 连接到一个项目 work
 它不是一个完整 agent 框架，也不是要替代你的开发环境。它更像一座小桥：把 LLM 的交互界面、安全的项目上下文读取、Docker 沙箱执行，以及可选的 Codex handoff 串起来。
 
 > [!IMPORTANT]
-> **项目状态（2026 年 11 月）——预计为最后一个版本。** ChatGPT 与 Codex 的
-> 使用额度将于 2026 年 12 月合并。届时额度共用，本项目存在的主要前提——
-> "看项目走 ChatGPT、实现走 Codex"的额度拆分——不复存在，项目在 ChatGPT
-> 下的实际价值也会随之降低。仓库会保持可用，但不再计划更新。
+> **项目状态（2026 年 11 月）。** ChatGPT 与 Codex 的使用额度将于 2026 年 12 月合并。
+> 届时额度共用，本项目存在的主要前提——"看项目走 ChatGPT、实现走 Codex"的额度拆分——
+> 不复存在，项目在 ChatGPT 下的实际价值也会随之降低。仓库会保持可用。
 
 ## 初衷
 
@@ -185,6 +184,20 @@ npm run --silent bridge -- start \
   --tunnel external \
   --public-base-url https://mcp.example.com
 ```
+
+Worker relay（稳定 URL，重启不变，一个 Cloudflare Worker 可以同时服务多个项目）：
+
+```bash
+export RELAY_ADMIN_TOKEN=<部署 relay/ 时通过 wrangler secret put 设置的值>
+npm run --silent bridge -- start \
+  --project-root /absolute/path/to/project \
+  --tunnel worker-relay \
+  --relay-base-url https://your-relay.workers.dev
+```
+
+这个模式解决的是"每次重启 tunnel URL 都会变"的问题：URL 固定在 Cloudflare Worker
+上，本地 runner 主动连出去，Worker 只是按 connector id 转发。完整设计、部署步骤、
+三种密钥的边界说明见 [docs/13-worker-relay.md](docs/13-worker-relay.md)。
 
 启动后会输出：
 
@@ -364,6 +377,7 @@ npm run test:e2e
 - [docs/06-threat-model.md](docs/06-threat-model.md)
 - [docs/10-codex-handoff.md](docs/10-codex-handoff.md)
 - [docs/11-linux-server-tunnel.md](docs/11-linux-server-tunnel.md)
+- [docs/13-worker-relay.md](docs/13-worker-relay.md)
 - [docs/12-中文使用指南.md](docs/12-中文使用指南.md)
 
 ## 状态

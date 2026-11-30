@@ -45,5 +45,6 @@ Tunnel modes:
 - `none` / `local`: reports the local `http://127.0.0.1:<port>/mcp` URL.
 - `external`: records a caller-provided `--public-base-url`.
 - `cloudflare`: starts `cloudflared tunnel --url http://127.0.0.1:<port>/mcp` and captures the Quick Tunnel URL.
+- `worker-relay`: provisions/reuses a connector on a separately deployed Cloudflare Worker and spawns a local runner that dials out to it, giving a stable per-project URL independent of process restarts. See [13-worker-relay.md](13-worker-relay.md).
 
 The adapter writes generated config, token state, and logs under `.secure-mcp/`. That directory is ignored by git and blocked by the runtime's secret-like path policy.

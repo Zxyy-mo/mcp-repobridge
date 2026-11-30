@@ -1,0 +1,31 @@
+{
+  "name": "mcp-repobridge-relay",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Optional Cloudflare Worker + Durable Object relay giving mcp-repobridge a stable public URL that fans out by connector id to one attached local runner.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "dev": "npm run build:console && wrangler dev",
+    "build:console": "npm --prefix console run build",
+    "deploy": "npm run build:console && wrangler deploy",
+    "test": "vitest run",
+    "lint": "tsc --noEmit -p tsconfig.json",
+    "typegen": "wrangler types"
+  },
+  "dependencies": {
+    "zod": "^4.4.3"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-pool-workers": "^0.22.0",
+    "@cloudflare/workers-types": "^5.20260924.1",
+    "typescript": "^6.0.3",
+    "vitest": "^4.1.10",
+    "wrangler": "^4.138.0"
+  },
+  "allowScripts": {
+    "esbuild@0.28.1": true,
+    "workerd@1.20260815.1": true,
+    "workerd@1.20260921.1": true
+  }
+}

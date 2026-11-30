@@ -23,6 +23,12 @@ const DENY_PATTERNS: RegExp[] = [
   /rm\s+-[^\s]*f[^\s]*r[^\s]*\s+\/workspace\b/i
 ];
 
+// Allowlist mode is meant to run exactly one trusted command with arguments,
+// never a shell pipeline. Without this check, `<allowed prefix> && anything`
+// or `<allowed prefix> | anything` passes the prefix match and still reaches
+// bash -lc, defeating the allowlist.
+const SHELL_METACHARACTER_PATTERN = /[;&|`\n\r]|\$\(|<\(|>\(/;
+
 export function validateCommand(
   command: string,
   options?: {
@@ -40,6 +46,11 @@ export function validateCommand(
     throw new PolicyError(`Command exceeds max length ${maxLength}`);
   }
   if (options?.mode === "allowlist") {
+    if (SHELL_METACHARACTER_PATTERN.test(command)) {
+      throw new PolicyError(
+        "Command rejected by allowlist policy: shell metacharacters (;, &, |, `, $(), <(), >()) are not permitted"
+      );
+    }
     const allowed = options.allowedCommands ?? [];
     if (!allowed.some((prefix) => trimmed === prefix || trimmed.startsWith(`${prefix} `))) {
       throw new PolicyError("Command rejected by allowlist policy");

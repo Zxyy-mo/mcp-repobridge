@@ -75,7 +75,10 @@ export async function execContainerTool(
       timestamp: new Date().toISOString(),
       tool: "exec_container",
       action: "deny",
-      summary: { commandPreview: input.command.slice(0, 120), reason: String(error) },
+      summary: {
+        commandPreview: input.command.slice(0, 120),
+        reason: error instanceof Error ? error.message : String(error)
+      },
       durationMs: Date.now() - started
     });
     throw error;

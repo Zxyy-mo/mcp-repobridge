@@ -16,12 +16,11 @@ framework: it is the bridge between an LLM interface and a repository, not a
 replacement for your development environment.
 
 > [!IMPORTANT]
-> **Project status (November 2026) — expected final release.** ChatGPT and
-> Codex usage quotas are set to be merged in December 2026. Once they share a
-> single pool, the main reason this bridge exists — letting ChatGPT inspect a
-> repo while Codex quota stays separate — goes away, so the project's
-> practical value under ChatGPT will be limited. The repository stays
-> available as-is; no further updates are planned.
+> **Project status (November 2026).** ChatGPT and Codex usage quotas are set to
+> be merged in December 2026. Once they share a single pool, the main reason
+> this bridge exists — letting ChatGPT inspect a repo while Codex quota stays
+> separate — goes away, so the project's practical value under ChatGPT will be
+> limited. The repository stays available as-is.
 
 ## Why This Exists
 
@@ -210,6 +209,20 @@ npm run --silent bridge -- start \
   --tunnel external \
   --public-base-url https://mcp.example.com
 ```
+
+Worker relay (stable URL across restarts, multiple projects behind one
+Cloudflare Worker):
+
+```bash
+export RELAY_ADMIN_TOKEN=<value set with "wrangler secret put" in relay/>
+npm run --silent bridge -- start \
+  --project-root /absolute/path/to/project \
+  --tunnel worker-relay \
+  --relay-base-url https://your-relay.workers.dev
+```
+
+See [docs/13-worker-relay.md](docs/13-worker-relay.md) for deploying `relay/`
+and the full design.
 
 The command prints:
 
@@ -406,6 +419,7 @@ Useful docs:
 - [docs/06-threat-model.md](docs/06-threat-model.md)
 - [docs/10-codex-handoff.md](docs/10-codex-handoff.md)
 - [docs/11-linux-server-tunnel.md](docs/11-linux-server-tunnel.md)
+- [docs/13-worker-relay.md](docs/13-worker-relay.md)
 - [README.zh-CN.md](README.zh-CN.md)
 - [docs/12-中文使用指南.md](docs/12-中文使用指南.md)
 

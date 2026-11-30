@@ -45,7 +45,7 @@ export async function prepareWorkspaceSnapshot(config: RuntimeConfig): Promise<P
     // The managed parent remains 0700 on the host. The mounted copy itself is
     // writable by the configured non-root container user even when its UID does
     // not match the host runtime UID (for example on Docker Desktop).
-    await fs.mkdir(workspacePath, { mode: 0o777 });
+    await makeWritableDirectory(workspacePath);
     await copyDirectory(config, workspaceRoot, workspacePath, "", workspaceRoot, summary);
     return { root: snapshotRoot, workspacePath, summary };
   } catch (error) {
@@ -83,6 +83,33 @@ export async function isManagedWorkspaceSnapshot(snapshotWorkspacePath: string):
   } catch {
     return false;
   }
+}
+
+// fs.mkdtemp appends six random characters to the prefix.
+const SNAPSHOT_NAME_PATTERN = /^snapshot-[A-Za-z0-9]{6}$/;
+
+/**
+ * The host path of the snapshot a sandbox mounted, given the bind source the
+ * daemon reports for it. The daemon reports that source in its own mount
+ * namespace, which is not always a host path (Rancher Desktop reports
+ * C:\Users\x as /mnt/c/Users/x), so a source that is not one is recognised by
+ * the snapshot's unique directory name inside the managed base.
+ */
+export async function resolveWorkspaceSnapshotPath(reportedSource: string): Promise<string | undefined> {
+  if (await isManagedWorkspaceSnapshot(reportedSource)) return reportedSource;
+
+  const segments = reportedSource.replace(/\\/g, "/").replace(/\/+$/, "").split("/");
+  const snapshotName = segments.at(-2);
+  if (
+    segments.at(-1) !== "workspace" ||
+    snapshotName === undefined ||
+    !SNAPSHOT_NAME_PATTERN.test(snapshotName) ||
+    segments.at(-3) !== SNAPSHOT_BASE_NAME
+  ) {
+    return undefined;
+  }
+  const candidate = path.join(await ensureSnapshotBase(), snapshotName, "workspace");
+  return (await isManagedWorkspaceSnapshot(candidate)) ? candidate : undefined;
 }
 
 async function ensureSnapshotBase(): Promise<string> {
@@ -124,7 +151,7 @@ async function copyDirectory(
     }
 
     if (stat.isDirectory()) {
-      await fs.mkdir(destinationPath, { mode: 0o777 });
+      await makeWritableDirectory(destinationPath);
       summary.directoriesCopied += 1;
       await copyDirectory(config, sourcePath, destinationPath, relativePath, workspaceRoot, summary);
       continue;
@@ -143,6 +170,14 @@ async function copyDirectory(
     }
     summary.specialEntriesSkipped += 1;
   }
+}
+
+// mkdir passes the mode through the process umask (0777 becomes 0755 under the
+// usual 022), and the sandbox user need not be the user running the bridge.
+// Make the directory writable explicitly, as the copied files already are.
+async function makeWritableDirectory(directoryPath: string): Promise<void> {
+  await fs.mkdir(directoryPath, { mode: 0o777 });
+  await fs.chmod(directoryPath, 0o777);
 }
 
 async function copyRegularFile(sourcePath: string, destinationPath: string, sourceMode: number): Promise<number> {

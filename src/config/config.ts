@@ -196,6 +196,29 @@ export const ConfigSchema = z.object({
       "CODEX_HOME"
     ],
     allowedEnvPrefixes: ["CODEX_"]
+  }),
+  relay: z.object({
+    enabled: z.boolean().default(false),
+    connectorId: z.string().min(1).optional(),
+    relayBaseUrl: z.string().min(1).optional(),
+    pairingSecretEnv: z.string().default("SECURE_MCP_RELAY_PAIRING_SECRET"),
+    localMcpUrl: z.string().min(1).optional(),
+    reconnectMinDelayMs: z.number().int().positive().default(1000),
+    reconnectMaxDelayMs: z.number().int().positive().default(30000),
+    headTimeoutMs: z.number().int().positive().default(60000),
+    heartbeatIntervalMs: z.number().int().positive().default(25000),
+    heartbeatTimeoutMs: z.number().int().positive().default(75000)
+  }).refine((relay) => relay.heartbeatIntervalMs < relay.heartbeatTimeoutMs, {
+    message: "relay.heartbeatIntervalMs must be smaller than relay.heartbeatTimeoutMs",
+    path: ["heartbeatIntervalMs"]
+  }).default({
+    enabled: false,
+    pairingSecretEnv: "SECURE_MCP_RELAY_PAIRING_SECRET",
+    reconnectMinDelayMs: 1000,
+    reconnectMaxDelayMs: 30000,
+    headTimeoutMs: 60000,
+    heartbeatIntervalMs: 25000,
+    heartbeatTimeoutMs: 75000
   })
 });
 

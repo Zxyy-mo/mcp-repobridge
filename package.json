@@ -1,6 +1,6 @@
 {
   "name": "mcp-repobridge",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "license": "Apache-2.0",
   "type": "module",
   "scripts": {
@@ -10,16 +10,19 @@
     "lint": "tsc --noEmit -p tsconfig.json",
     "start": "node dist/index.js --config=examples/config.example.json",
     "bridge": "node scripts/secure_bridge.mjs",
-    "codex-worker": "node dist/cli/codexWorker.js"
+    "codex-worker": "node dist/cli/codexWorker.js",
+    "relay-runner": "node dist/cli/relayRunner.js"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "latest",
     "zod": "latest",
-    "fast-glob": "latest"
+    "fast-glob": "latest",
+    "ws": "latest"
   },
   "devDependencies": {
     "@types/node": "latest",
     "typescript": "latest",
-    "vitest": "latest"
+    "vitest": "latest",
+    "@types/ws": "latest"
   }
 }

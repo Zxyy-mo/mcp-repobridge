@@ -107,7 +107,7 @@ export function createRegisteredMcpServer(config: RuntimeConfig): McpServer {
   const server = new McpServer(
     {
       name: "mcp-repobridge",
-      version: "0.1.1"
+      version: "0.1.2"
     },
     {
       instructions: [

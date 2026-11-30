@@ -108,6 +108,15 @@ export function testConfig(root: string, overrides: DeepPartial<RuntimeConfig> =
         "CODEX_HOME"
       ],
       allowedEnvPrefixes: ["CODEX_"]
+    },
+    relay: {
+      enabled: false,
+      pairingSecretEnv: "SECURE_MCP_RELAY_PAIRING_SECRET",
+      reconnectMinDelayMs: 1000,
+      reconnectMaxDelayMs: 30000,
+      headTimeoutMs: 60000,
+      heartbeatIntervalMs: 25000,
+      heartbeatTimeoutMs: 75000
     }
   };
 
@@ -120,6 +129,7 @@ export function testConfig(root: string, overrides: DeepPartial<RuntimeConfig> =
     policy: { ...config.policy, ...overrides.policy },
     audit: { ...config.audit, ...overrides.audit },
     extensions: { ...config.extensions, ...overrides.extensions },
-    codexHandoff: { ...config.codexHandoff, ...overrides.codexHandoff }
+    codexHandoff: { ...config.codexHandoff, ...overrides.codexHandoff },
+    relay: { ...config.relay, ...overrides.relay }
   };
 }

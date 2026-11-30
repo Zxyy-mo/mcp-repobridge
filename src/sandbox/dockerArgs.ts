@@ -24,9 +24,11 @@ export function buildDockerRunArgs(config: RuntimeConfig, snapshotWorkspacePath:
     args.push("--tmpfs", tmpfs);
   }
 
+  // A bind mount is writable by default. `docker --mount` has no `rw` field
+  // (that spelling belongs to `--volume`) and exits 125 when one is given.
   args.push(
     "--mount",
-    `type=bind,source=${snapshotWorkspacePath},target=${config.workspace.containerPath},rw`,
+    `type=bind,source=${snapshotWorkspacePath},target=${config.workspace.containerPath}`,
     config.sandbox.image,
     "sleep",
     "infinity"

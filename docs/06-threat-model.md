@@ -131,3 +131,13 @@ Docker is not a perfect security boundary. This runtime reduces blast radius com
 ## Security principle
 
 Treat the MCP client and model as untrusted agents. Expose minimal capabilities and enforce boundaries in code, not prompts.
+
+## Optional components with their own threat model
+
+The optional `worker-relay` tunnel mode (see
+[13-worker-relay.md](13-worker-relay.md)) introduces a Cloudflare Worker and a
+local runner process outside this list. It is designed to be a transport
+only: it does not change how MCP requests are authenticated, and it defers
+Origin/bearer-token enforcement entirely to this runtime. Its own document
+covers the additional secrets it introduces (a relay admin token and a
+per-connector pairing secret) and their blast radius.

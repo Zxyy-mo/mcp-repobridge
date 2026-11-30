@@ -27,6 +27,9 @@ describe.skipIf(!RUN_E2E)("docker sandbox e2e", () => {
         containerName: `mcp-repobridge-e2e-${process.pid}`,
         image: "secure-mcp-sandbox:latest",
         timeoutMs: 1500,
+        // Wait for plain commands instead of accepting them as tasks on hosts
+        // where a docker exec round trip exceeds the short default yield.
+        commandYieldMs: 1500,
         maxOutputBytes: 2048
       }
     });
@@ -116,6 +119,23 @@ describe.skipIf(!RUN_E2E)("docker sandbox e2e", () => {
     expect(workspaceMount?.Source).not.toBe(root);
     expect(mounts).not.toContain("/var/run/docker.sock");
     expect(mounts).not.toContain(".ssh");
+  });
+
+  it("removes the workspace snapshot when it stops", async () => {
+    // The daemon reports the bind source in its own mount namespace, so locate
+    // the host copy by its directory name inside the managed base.
+    const inspected = await inspectSandbox(config);
+    const [container] = JSON.parse(inspected.stdout) as Array<{
+      Mounts: Array<{ Destination: string; Source: string }>;
+    }>;
+    const reported = container.Mounts.find((mount) => mount.Destination === "/workspace")?.Source ?? "";
+    const snapshotName = path.posix.basename(path.posix.dirname(reported.replace(/\\/g, "/")));
+    const snapshotRoot = path.join(os.tmpdir(), "mcp-repobridge-sandboxes", snapshotName);
+    await expect(fs.stat(path.join(snapshotRoot, "workspace", "hello.txt"))).resolves.toBeDefined();
+
+    expect((await stopSandbox(config)).code).toBe(0);
+
+    await expect(fs.stat(snapshotRoot)).rejects.toThrow();
   });
 });
 

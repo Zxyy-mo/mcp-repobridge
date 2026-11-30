@@ -262,7 +262,7 @@ async function withUpstreamClient<T>(
     });
     transport.stderr?.on("data", () => undefined);
     client = new Client(
-      { name: "mcp-repobridge-extension-gateway", version: "0.1.1" },
+      { name: "mcp-repobridge-extension-gateway", version: "0.1.2" },
       { capabilities: {} }
     );
     await client.connect(transport, {

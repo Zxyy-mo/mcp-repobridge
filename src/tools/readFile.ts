@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import { constants } from "node:fs";
 import { createHash } from "node:crypto";
+import path from "node:path";
 import type { RuntimeConfig } from "../config/config.js";
 import { auditToolCall } from "../audit/auditLog.js";
 import { assertNotSecretLike, resolveWorkspacePath } from "../policy/pathPolicy.js";
@@ -54,6 +55,7 @@ export async function readFileRange(
     const nextOffset = offset + bytesRead;
     return {
       path: input.path,
+      workspaceRelative: path.relative(config.workspace.root, target).replace(/\\/g, "/"),
       content: buffer.subarray(0, bytesRead).toString("utf8"),
       encoding: "utf-8" as const,
       offset,

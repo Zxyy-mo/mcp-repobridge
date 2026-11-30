@@ -22,6 +22,7 @@ describe("file tools", () => {
       content: "bc",
       truncated: true,
       bytesRead: 2,
+      workspaceRelative: "file.txt",
       nextOffset: 3,
       totalBytes: 6,
       sha256: expect.stringMatching(/^[a-f0-9]{64}$/),
@@ -30,7 +31,8 @@ describe("file tools", () => {
     await expect(readFileTool(config, { path: "file.txt", limit: 100 })).resolves.toMatchObject({
       content: "abc",
       truncated: true,
-      bytesRead: 3
+      bytesRead: 3,
+      workspaceRelative: "file.txt"
     });
 
     const boundedHashConfig = testConfig(root, { workspace: { maxReadBytes: 3, maxHashBytes: 3 } });
@@ -57,6 +59,18 @@ describe("file tools", () => {
     expect(result.results[1]).toMatchObject({ ok: false, error: { code: "RESULT_BUDGET_EXCEEDED" } });
     expect(result.results[2]).toMatchObject({ ok: false, error: { code: "RESULT_BUDGET_EXCEEDED" } });
     expect(result.nextAction?.tool).toBe("read_files");
+  });
+
+  it("list_directory sorts entries by name before capping", async () => {
+    const root = await makeWorkspace();
+    for (const name of ["banana.txt", "apple.txt", "cherry.txt"]) {
+      await fs.writeFile(path.join(root, name), name);
+    }
+    const config = testConfig(root, { workspace: { maxDirectoryEntries: 2 } });
+
+    const result = await listDirectoryTool(config, { path: "." });
+    expect(result.entries.map((entry) => entry.name)).toEqual(["apple.txt", "banana.txt"]);
+    expect(result.truncated).toBe(true);
   });
 
   it("list_directory caps results and filters secret-like entries", async () => {
@@ -184,6 +198,30 @@ describe("file tools", () => {
     expect(result.records).toEqual([{ tool: "two" }, { tool: "three" }]);
     expect(result.truncated).toBe(true);
   });
+
+  it("audit_log_tail scans backward across chunk boundaries without loading the whole file", async () => {
+    const root = await makeWorkspace();
+    const config = testConfig(root, { audit: { enabled: false } });
+    await fs.mkdir(path.join(root, ".secure-mcp"), { recursive: true });
+    // Force multiple 64 KiB backward-read chunks and include multi-byte UTF-8
+    // near a chunk boundary to prove codepoints are never split.
+    const padding = "x".repeat(70 * 1024);
+    const lines = [
+      JSON.stringify({ tool: "padding", note: padding }),
+      JSON.stringify({ tool: "unicode", note: "文件路径 café 🚀" }),
+      JSON.stringify({ tool: "last" })
+    ];
+    await fs.writeFile(path.join(root, ".secure-mcp", "audit.log"), lines.join("\n"));
+
+    const result = await auditLogTailTool(config, { lines: 2 });
+    expect(result.records).toEqual([
+      { tool: "unicode", note: "文件路径 café 🚀" },
+      { tool: "last" }
+    ]);
+    expect(result.truncated).toBe(true);
+  });
+
+
 });
 
 async function makeWorkspace(): Promise<string> {

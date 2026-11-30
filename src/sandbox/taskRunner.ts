@@ -12,21 +12,22 @@ import {
   type SandboxTask
 } from "./taskStore.js";
 
-const TASK_WRAPPER = [
+// The statements are joined with "; ", so a statement must not end in `&`:
+// bash rejects `&;` with a syntax error and the task would fail immediately.
+export const TASK_WRAPPER = [
   "set -u",
   "task_dir=/tmp/mcp-repobridge-tasks",
   "mkdir -p \"$task_dir\"",
   "pid_file=\"$task_dir/$1.pid\"",
   "cleanup() { rm -f \"$pid_file\"; }",
   "trap cleanup EXIT",
-  "setsid bash -lc \"$2\" &",
-  "child=$!",
+  "setsid bash -lc \"$2\" & child=$!",
   "printf '%s\\n' \"$child\" > \"$pid_file\"",
   "wait \"$child\"",
   "exit $?"
 ].join("; ");
 
-const TASK_TERMINATOR = [
+export const TASK_TERMINATOR = [
   "set -u",
   "pid_file=\"/tmp/mcp-repobridge-tasks/$1.pid\"",
   "signal=$2",

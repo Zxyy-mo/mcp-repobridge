@@ -4,6 +4,7 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { buildDockerRunArgs } from "../src/sandbox/dockerArgs.js";
 import { execContainerTool, resolveContainerWorkdir } from "../src/tools/execContainer.js";
+import { safeToolCall, type ToolEnvelope } from "../src/server/toolEnvelope.js";
 import { testConfig } from "./helpers.js";
 
 describe("docker sandbox policy", () => {
@@ -28,6 +29,10 @@ describe("docker sandbox policy", () => {
     expect(args).toContain("--pids-limit");
     expect(args).toContain(String(config.sandbox.pidsLimit));
     expect(joined).toContain(`source=${snapshotPath}`);
+    // `--mount` rejects a bare `rw` field with exit code 125; writable is the default.
+    expect(args[args.indexOf("--mount") + 1]).toBe(
+      `type=bind,source=${snapshotPath},target=${config.workspace.containerPath}`
+    );
     expect(joined).not.toContain(`source=${config.workspace.root}`);
     expect(joined).not.toContain("/var/run/docker.sock");
     expect(joined).not.toContain(`${os.homedir()}:`);
@@ -53,4 +58,46 @@ describe("docker sandbox policy", () => {
     expect(record.action).toBe("deny");
     expect(record.summary.commandPreview).toContain("curl");
   });
+
+  it("surfaces a clear hint when docker itself is unavailable", async () => {
+    const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "secure-mcp-exec-")));
+
+    // Docker must be missing for the whole call, so hide it with an empty PATH
+    // instead of depending on the host not having Docker installed. Without
+    // this the spawn failure used to surface as a raw ENOENT error instead of
+    // an actionable classification.
+    await withoutDockerOnPath(async () => {
+      const manual = await safeToolCall("exec_container", () =>
+        execContainerTool(testConfig(root), { command: "echo ok" })
+      );
+      const onDemand = await safeToolCall("exec_container", () =>
+        execContainerTool(testConfig(root, { sandbox: { startMode: "on-demand" } }), { command: "echo ok" })
+      );
+
+      expect((manual.structuredContent as ToolEnvelope).error).toMatchObject({
+        code: "DOCKER_UNAVAILABLE",
+        retryable: false
+      });
+      expect((onDemand.structuredContent as ToolEnvelope).error).toMatchObject({
+        code: "DOCKER_UNAVAILABLE",
+        retryable: false
+      });
+    });
+  });
 });
+
+async function withoutDockerOnPath(run: () => Promise<void>): Promise<void> {
+  const emptyPath = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "secure-mcp-empty-path-")));
+  // process.env is case-sensitive inside worker threads on Windows, where the
+  // variable may be spelled "Path", so replace every casing of it.
+  const saved = Object.entries(process.env).filter(([name]) => name.toUpperCase() === "PATH");
+  for (const [name] of saved) delete process.env[name];
+  process.env.PATH = emptyPath;
+  try {
+    await run();
+  } finally {
+    delete process.env.PATH;
+    for (const [name, value] of saved) process.env[name] = value;
+    await fs.rm(emptyPath, { recursive: true, force: true });
+  }
+}

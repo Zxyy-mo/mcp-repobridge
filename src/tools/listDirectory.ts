@@ -23,6 +23,9 @@ export async function listDirectoryTool(config: RuntimeConfig, input: { path: st
     const workspaceRelative = path.relative(config.workspace.root, target).replace(/\\/g, "/");
     const scope = { path: workspaceRelative };
     const position = decodeCursor<{ after: string }>(input.cursor, "list_directory", scope);
+    // readdir order is arbitrary on many filesystems; sort before capping so a
+    // limited listing is a deterministic prefix rather than an arbitrary subset
+    // (and so cursor continuation has a stable ordering to resume from).
     const entries = (await fs.readdir(target, { withFileTypes: true }))
       .sort((left, right) => left.name.localeCompare(right.name));
     const visibleEntries = [];

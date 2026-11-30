@@ -123,5 +123,14 @@
     "allowedEnvPrefixes": [
       "CODEX_"
     ]
+  },
+  "relay": {
+    "enabled": false,
+    "pairingSecretEnv": "SECURE_MCP_RELAY_PAIRING_SECRET",
+    "reconnectMinDelayMs": 1000,
+    "reconnectMaxDelayMs": 30000,
+    "headTimeoutMs": 60000,
+    "heartbeatIntervalMs": 25000,
+    "heartbeatTimeoutMs": 75000
   }
 }

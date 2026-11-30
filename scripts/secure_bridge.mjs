@@ -8,6 +8,19 @@ import { spawn } from "node:child_process";
 
 const DEFAULT_PORT = 8765;
 const DEFAULT_TOKEN_ENV = "SECURE_MCP_TOKEN";
+const DEFAULT_RELAY_ADMIN_TOKEN_ENV = "RELAY_ADMIN_TOKEN";
+const DEFAULT_RELAY_PAIRING_SECRET_ENV = "SECURE_MCP_RELAY_PAIRING_SECRET";
+
+// The relay admin token can rotate and revoke every connector on the Worker.
+// Neither the MCP runtime nor the relay runner needs it, so it is never
+// passed down to them even when it is exported in the calling shell.
+function childEnv(options, extra) {
+  const env = { ...process.env, ...extra };
+  for (const name of [DEFAULT_RELAY_ADMIN_TOKEN_ENV, options.relayAdminTokenEnv]) {
+    if (name) delete env[name];
+  }
+  return env;
+}
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(SCRIPT_DIR, "..");
 
@@ -54,18 +67,27 @@ async function start(options) {
   }
 
   await fs.mkdir(stateDir, { recursive: true });
+
+  // For worker-relay this must happen before runtimeConfig() below, because
+  // the resolved connectorId/relayBaseUrl/pairingSecretEnv are written into
+  // the same runtime.config.json that dist/cli/relayRunner.js reads.
+  let relayConnector;
+  if (tunnelMode === "worker-relay") {
+    relayConnector = await provisionOrLoadConnector(options, stateDir);
+  }
+
   const configPath = path.resolve(options.config ?? path.join(stateDir, "runtime.config.json"));
   const extensionConfig = options.extensionsConfig
     ? await loadExtensionConfig(path.resolve(options.extensionsConfig))
     : options.extensionConfigValue;
-  const config = runtimeConfig(projectRoot, port, tokenEnv, { ...options, extensionConfig });
+  const config = runtimeConfig(projectRoot, port, tokenEnv, { ...options, extensionConfig }, relayConnector);
   await fs.writeFile(configPath, JSON.stringify(config, null, 2), { mode: 0o600 });
 
   const outPath = path.join(stateDir, "runtime.out.log");
   const errPath = path.join(stateDir, "runtime.err.log");
   const runtime = spawn(process.execPath, [runtimeEntry, `--config=${configPath}`], {
     cwd: projectRoot,
-    env: { ...process.env, [tokenEnv]: token },
+    env: childEnv(options, { [tokenEnv]: token }),
     detached: true,
     stdio: ["ignore", fsSync.openSync(outPath, "a"), fsSync.openSync(errPath, "a")]
   });
@@ -74,11 +96,13 @@ async function start(options) {
     runtime.unref();
     await sleep(750);
     if (!isProcessRunning(runtime.pid)) {
-      throw new Error(`secure-mcp-runtime exited during startup. See ${errPath}`);
+      const tail = await tailTextIfExists(errPath, 20);
+      const detail = tail ? `\n${tail}` : "";
+      throw new Error(`secure-mcp-runtime exited during startup. See ${errPath}${detail}`);
     }
 
     const localMcpUrl = `http://127.0.0.1:${port}/mcp`;
-    tunnel = await startTunnel(options, localMcpUrl, stateDir);
+    tunnel = await startTunnel(options, localMcpUrl, stateDir, { projectRoot, configPath, relayConnector });
   } catch (error) {
     if (runtime.pid && isProcessRunning(runtime.pid)) {
       stopProcess(runtime.pid);
@@ -87,7 +111,8 @@ async function start(options) {
     throw error;
   }
   const localMcpUrl = `http://127.0.0.1:${port}/mcp`;
-  const publicMcpUrl = tunnel.publicBaseUrl ? `${tunnel.publicBaseUrl.replace(/\/+$/, "")}/mcp` : localMcpUrl;
+  const publicMcpUrl = tunnel.publicMcpUrl
+    ?? (tunnel.publicBaseUrl ? `${tunnel.publicBaseUrl.replace(/\/+$/, "")}/mcp` : localMcpUrl);
   const state = {
     startedAt: new Date().toISOString(),
     projectRoot,
@@ -141,6 +166,9 @@ async function status(options) {
     runtimePid: state.runtime?.pid,
     tunnelRunning: Boolean(state.tunnel?.pid && isProcessRunning(state.tunnel.pid)),
     tunnelPid: state.tunnel?.pid,
+    tunnelMode: state.tunnel?.mode,
+    relayConnectorId: state.tunnel?.connectorId,
+    relayBaseUrl: state.tunnel?.relayBaseUrl,
     localMcpUrl: state.localMcpUrl,
     publicMcpUrl: state.publicMcpUrl,
     codexHandoffEnabled: state.codexHandoffEnabled,
@@ -161,6 +189,9 @@ async function rotate(options) {
   if (state?.runtime?.pid && isProcessRunning(state.runtime.pid)) {
     await stop(options);
   }
+  if (state?.tunnel?.mode === "worker-relay") {
+    await rotateRelayPairingSecret({ ...options, projectRoot: options.projectRoot ?? state.projectRoot });
+  }
   await start({
     ...options,
     extensionConfigValue: options.extensionsConfig ? undefined : existingRuntimeConfig?.extensions,
@@ -170,7 +201,7 @@ async function rotate(options) {
   });
 }
 
-async function startTunnel(options, localMcpUrl, stateDir) {
+async function startTunnel(options, localMcpUrl, stateDir, context) {
   const tunnelMode = options.tunnel ?? "none";
   if (tunnelMode === "none" || tunnelMode === "local") {
     return { mode: tunnelMode };
@@ -180,6 +211,9 @@ async function startTunnel(options, localMcpUrl, stateDir) {
       throw new Error("--public-base-url is required with --tunnel external");
     }
     return { mode: "external", publicBaseUrl: options.publicBaseUrl };
+  }
+  if (tunnelMode === "worker-relay") {
+    return startWorkerRelayRunner(options, context.relayConnector, context.projectRoot, context.configPath, stateDir);
   }
   if (tunnelMode !== "cloudflare") {
     throw new Error(`Unsupported tunnel mode: ${tunnelMode}`);
@@ -220,7 +254,138 @@ async function waitForCloudflareUrl(logPaths, timeoutMs) {
   throw new Error(`Timed out waiting for cloudflared URL. See ${logPaths.join(" and ")}`);
 }
 
-function runtimeConfig(projectRoot, port, tokenEnv, options) {
+// --- Worker relay (optional tunnel mode) -----------------------------------
+//
+// See docs/13-worker-relay.md. Three distinct secrets are involved and never
+// mixed: the MCP bearer token (unchanged, existing behavior), the relay
+// admin token (deploy-time secret for the Worker, read from
+// options.relayAdminTokenEnv, never written to any state file), and the
+// per-connector pairing secret (generated by the Worker, persisted here in
+// relay-state.json so re-running `start` in the same project directory
+// reuses the same connector id and secret instead of provisioning a new one
+// every time).
+
+function startWorkerRelayRunner(options, relayConnector, projectRoot, configPath, stateDir) {
+  const runnerEntry = path.resolve(REPO_ROOT, "dist", "cli", "relayRunner.js");
+  if (!fsSync.existsSync(runnerEntry)) {
+    throw new Error(`Relay runner entry not found: ${runnerEntry}. Run npm run build first.`);
+  }
+  const outPath = path.join(stateDir, "relay-runner.out.log");
+  const errPath = path.join(stateDir, "relay-runner.err.log");
+  const child = spawn(process.execPath, [runnerEntry, `--config=${configPath}`], {
+    cwd: projectRoot,
+    env: childEnv(options, { [relayConnector.pairingSecretEnv]: relayConnector.pairingSecret }),
+    detached: true,
+    stdio: ["ignore", fsSync.openSync(outPath, "a"), fsSync.openSync(errPath, "a")]
+  });
+  child.unref();
+  const publicMcpUrl = `${relayConnector.relayBaseUrl.replace(/\/+$/, "")}/mcp/${encodeURIComponent(relayConnector.connectorId)}`;
+  return {
+    mode: "worker-relay",
+    pid: child.pid,
+    connectorId: relayConnector.connectorId,
+    relayBaseUrl: relayConnector.relayBaseUrl,
+    publicMcpUrl,
+    stdout: outPath,
+    stderr: errPath
+  };
+}
+
+async function provisionOrLoadConnector(options, stateDir) {
+  const relayBaseUrl = options.relayBaseUrl;
+  if (!relayBaseUrl) {
+    throw new Error("--relay-base-url is required with --tunnel worker-relay");
+  }
+  const pairingSecretEnv = options.relayPairingSecretEnv ?? DEFAULT_RELAY_PAIRING_SECRET_ENV;
+  const adminTokenEnv = options.relayAdminTokenEnv ?? DEFAULT_RELAY_ADMIN_TOKEN_ENV;
+  const relayStatePath = path.join(stateDir, "relay-state.json");
+  const existing = await readJsonIfExists(relayStatePath);
+  const wantConnectorId = options.relayConnectorId;
+
+  if (
+    existing?.connectorId &&
+    existing?.pairingSecret &&
+    existing?.relayBaseUrl === relayBaseUrl &&
+    (!wantConnectorId || wantConnectorId === existing.connectorId)
+  ) {
+    return { ...existing, pairingSecretEnv, adminTokenEnv };
+  }
+
+  const adminToken = process.env[adminTokenEnv];
+  if (!adminToken) {
+    throw new Error(
+      `Missing relay admin token environment variable: ${adminTokenEnv}. Set it to the value chosen with ` +
+      `"wrangler secret put RELAY_ADMIN_TOKEN" when the relay/ Worker was deployed, then re-run this command.`
+    );
+  }
+  const connectorId = wantConnectorId ?? randomBytes(9).toString("base64url");
+  const provisioned = await callRelayAdmin(
+    relayBaseUrl,
+    adminToken,
+    "POST",
+    `/admin/connectors/${encodeURIComponent(connectorId)}`,
+    options.relayLabel ? { label: options.relayLabel } : undefined
+  );
+  const relayState = {
+    connectorId,
+    relayBaseUrl,
+    pairingSecret: provisioned.pairingSecret,
+    pairingSecretEnv,
+    adminTokenEnv,
+    createdAt: provisioned.createdAt
+  };
+  await fs.mkdir(stateDir, { recursive: true });
+  await fs.writeFile(relayStatePath, JSON.stringify(relayState, null, 2), { mode: 0o600 });
+  return relayState;
+}
+
+async function rotateRelayPairingSecret(options) {
+  const projectRoot = path.resolve(options.projectRoot ?? process.cwd());
+  const stateDir = path.resolve(options.stateDir ?? path.join(projectRoot, ".secure-mcp"));
+  const relayStatePath = path.join(stateDir, "relay-state.json");
+  const relayState = await readJsonIfExists(relayStatePath);
+  if (!relayState?.connectorId || !relayState?.relayBaseUrl) return;
+
+  const adminTokenEnv = options.relayAdminTokenEnv ?? relayState.adminTokenEnv ?? DEFAULT_RELAY_ADMIN_TOKEN_ENV;
+  const adminToken = process.env[adminTokenEnv];
+  if (!adminToken) {
+    throw new Error(`Missing relay admin token environment variable: ${adminTokenEnv}`);
+  }
+  const rotated = await callRelayAdmin(
+    relayState.relayBaseUrl,
+    adminToken,
+    "POST",
+    `/admin/connectors/${encodeURIComponent(relayState.connectorId)}/rotate`
+  );
+  const updated = { ...relayState, adminTokenEnv, pairingSecret: rotated.pairingSecret, rotatedAt: rotated.rotatedAt };
+  await fs.writeFile(relayStatePath, JSON.stringify(updated, null, 2), { mode: 0o600 });
+}
+
+async function callRelayAdmin(relayBaseUrl, adminToken, method, pathSuffix, body) {
+  const url = `${relayBaseUrl.replace(/\/+$/, "")}${pathSuffix}`;
+  const response = await fetch(url, {
+    method,
+    headers: {
+      Authorization: `Bearer ${adminToken}`,
+      ...(body ? { "Content-Type": "application/json" } : {})
+    },
+    body: body ? JSON.stringify(body) : undefined
+  });
+  const text = await response.text();
+  let parsed;
+  try {
+    parsed = text ? JSON.parse(text) : undefined;
+  } catch {
+    parsed = undefined;
+  }
+  if (!response.ok) {
+    const message = parsed?.error ?? text ?? `HTTP ${response.status}`;
+    throw new Error(`Relay admin request failed (${response.status} ${method} ${pathSuffix}): ${message}`);
+  }
+  return parsed ?? {};
+}
+
+function runtimeConfig(projectRoot, port, tokenEnv, options, relayConnector) {
   if (options.mountMode && options.mountMode !== "ro") {
     throw new Error("--mount-mode rw is no longer supported; the sandbox always uses a filtered ephemeral workspace copy");
   }
@@ -334,6 +499,18 @@ function runtimeConfig(projectRoot, port, tokenEnv, options) {
         "CODEX_HOME"
       ],
       allowedEnvPrefixes: splitList(options.codexAllowedEnvPrefixes) ?? ["CODEX_"]
+    },
+    relay: {
+      enabled: Boolean(relayConnector),
+      connectorId: relayConnector?.connectorId,
+      relayBaseUrl: relayConnector?.relayBaseUrl,
+      pairingSecretEnv: relayConnector?.pairingSecretEnv ?? options.relayPairingSecretEnv ?? DEFAULT_RELAY_PAIRING_SECRET_ENV,
+      localMcpUrl: options.relayLocalMcpUrl,
+      reconnectMinDelayMs: Number(options.relayReconnectMinDelayMs ?? 1000),
+      reconnectMaxDelayMs: Number(options.relayReconnectMaxDelayMs ?? 30000),
+      headTimeoutMs: Number(options.relayHeadTimeoutMs ?? 60000),
+      heartbeatIntervalMs: Number(options.relayHeartbeatIntervalMs ?? 25000),
+      heartbeatTimeoutMs: Number(options.relayHeartbeatTimeoutMs ?? 75000)
     }
   };
 }
@@ -440,6 +617,12 @@ async function readTextIfExists(filePath) {
   }
 }
 
+async function tailTextIfExists(filePath, maxLines) {
+  const text = await readTextIfExists(filePath);
+  if (!text.trim()) return "";
+  return text.trimEnd().split(/\r?\n/).slice(-maxLines).join("\n");
+}
+
 function isProcessRunning(pid) {
   if (!pid) return false;
   try {
@@ -510,7 +693,7 @@ function writeJson(value) {
 
 function printUsage() {
   process.stdout.write(`Usage:
-  node scripts/secure_bridge.mjs start --project-root <path> [--port 8765] [--tunnel none|external|cloudflare]
+  node scripts/secure_bridge.mjs start --project-root <path> [--port 8765] [--tunnel none|external|cloudflare|worker-relay]
   node scripts/secure_bridge.mjs status --project-root <path>
   node scripts/secure_bridge.mjs stop --project-root <path>
   node scripts/secure_bridge.mjs rotate --project-root <path>
@@ -518,6 +701,16 @@ function printUsage() {
 Tunnel options:
   --tunnel external --public-base-url https://your-host.example.com
   --tunnel cloudflare
+  --tunnel worker-relay --relay-base-url https://your-relay.workers.dev [--relay-connector-id <id>]
+
+Worker relay (stable URL across restarts, see docs/13-worker-relay.md):
+  Deploy relay/ once (wrangler secret put RELAY_ADMIN_TOKEN; npm run deploy --prefix relay).
+  export RELAY_ADMIN_TOKEN=<same value>
+  node scripts/secure_bridge.mjs start --project-root <path> \\
+    --tunnel worker-relay --relay-base-url https://your-relay.workers.dev
+  "start" also spawns dist/cli/relayRunner.js for you (like it does cloudflared);
+  run it by hand only if the runner needs to live on a different host than the
+  runtime (node dist/cli/relayRunner.js --config <path>/.secure-mcp/runtime.config.json).
 
 Codex handoff:
   --codex-handoff true

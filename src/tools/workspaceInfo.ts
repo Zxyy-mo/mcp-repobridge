@@ -76,6 +76,12 @@ export async function workspaceInfoTool(config: RuntimeConfig) {
       codexArgs: config.codexHandoff.codexArgs,
       allowedEnvKeys: config.codexHandoff.allowedEnvKeys,
       allowedEnvPrefixes: config.codexHandoff.allowedEnvPrefixes
+    },
+    relay: {
+      enabled: config.relay.enabled,
+      connectorId: config.relay.connectorId ?? null,
+      relayBaseUrl: config.relay.relayBaseUrl ?? null,
+      localMcpUrl: config.relay.localMcpUrl ?? null
     }
   }));
 }

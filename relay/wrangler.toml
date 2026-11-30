@@ -1,0 +1,55 @@
+name = "mcp-repobridge-relay"
+main = "src/worker.ts"
+compatibility_date = "2024-09-23"
+# Makes Request.signal abort when the runtime notices the client is gone.
+# RelayConnector uses it to stop a proxied request (and the runner's local
+# request) instead of holding the object awake. Detection is bounded by the
+# SSE heartbeat (see docs/13-worker-relay.md), not instantaneous.
+compatibility_flags = ["enable_request_signal"]
+
+# One Durable Object instance per connector id (see src/worker.ts). Storage
+# is per-instance and holds only the pairing-secret hash and small metadata;
+# see docs/13-worker-relay.md for what is and is not stored.
+[[durable_objects.bindings]]
+name = "CONNECTOR"
+class_name = "RelayConnector"
+
+# Single global instance (idFromName("registry")), see src/registry.ts.
+# Holds the cross-connector listing index and the admin console's login
+# sessions/lockout state. Never holds any pairing secret or MCP bearer token.
+[[durable_objects.bindings]]
+name = "REGISTRY"
+class_name = "ConnectorRegistry"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RelayConnector"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["ConnectorRegistry"]
+
+# Built admin console (relay/console). Only reachable at paths that are not
+# claimed by the API routes above. src/worker.ts's fetch() runs first for
+# every request (Workers only skips the Worker and serves an asset directly
+# when the path matches a literal file, which none of /healthz, /mcp/*,
+# /relay/*, or /admin/* ever do) and falls back to env.ASSETS.fetch() for
+# everything else. Cloudflare's separate "navigation requests bypass the
+# Worker" behavior only applies once compatibility_date >= 2025-04-01 (or the
+# equivalent compat flag) is set, which this Worker deliberately has not
+# opted into, specifically so that reasoning stays true; revisit this
+# comment and add run_worker_first for the API path prefixes if the compat
+# date is ever bumped past that threshold.
+[assets]
+directory = "./console/dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+
+# Set with: wrangler secret put RELAY_ADMIN_TOKEN
+# Never commit a real value here. Local `wrangler dev` reads .dev.vars instead.
+# [vars]
+# RELAY_ADMIN_TOKEN = "set-via-wrangler-secret-put-not-here"
+#
+# Optional timing knobs (defaults shown; see docs/13-worker-relay.md):
+# RELAY_HEAD_TIMEOUT_MS = "30000"       # wait for the runner's response headers
+# RELAY_STREAM_HEARTBEAT_MS = "15000"   # in-flight tick + SSE keepalive comment

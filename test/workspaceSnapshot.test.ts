@@ -2,7 +2,11 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { prepareWorkspaceSnapshot, removeWorkspaceSnapshot } from "../src/sandbox/workspaceSnapshot.js";
+import {
+  prepareWorkspaceSnapshot,
+  removeWorkspaceSnapshot,
+  resolveWorkspaceSnapshotPath
+} from "../src/sandbox/workspaceSnapshot.js";
 import { testConfig } from "./helpers.js";
 
 const roots: string[] = [];
@@ -39,6 +43,52 @@ describe("workspace snapshot", () => {
 
     await removeWorkspaceSnapshot(snapshot.workspacePath);
     await expect(fs.stat(snapshot.root)).rejects.toThrow();
+  });
+
+  // Windows does not report POSIX permission bits.
+  it.skipIf(process.platform === "win32")(
+    "keeps snapshot directories writable for the sandbox user regardless of the umask",
+    async () => {
+      const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "mcp-snapshot-umask-")));
+      roots.push(root);
+      await fs.mkdir(path.join(root, "src"));
+      await fs.writeFile(path.join(root, "src", "index.ts"), "export const value = 1;\n");
+
+      const previousUmask = process.umask(0o022);
+      let snapshot: Awaited<ReturnType<typeof prepareWorkspaceSnapshot>>;
+      try {
+        snapshot = await prepareWorkspaceSnapshot(testConfig(root));
+      } finally {
+        process.umask(previousUmask);
+      }
+      roots.push(snapshot.root);
+
+      // The sandbox runs as another UID, so the copy itself must stay world-writable,
+      // while the managed parent stays closed to every other host user.
+      expect((await fs.stat(snapshot.workspacePath)).mode & 0o777).toBe(0o777);
+      expect((await fs.stat(path.join(snapshot.workspacePath, "src"))).mode & 0o777).toBe(0o777);
+      expect((await fs.stat(path.dirname(snapshot.root))).mode & 0o777).toBe(0o700);
+    }
+  );
+
+  it("maps a bind source reported in the daemon's mount namespace back onto the host", async () => {
+    const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "mcp-snapshot-source-")));
+    roots.push(root);
+    await fs.writeFile(path.join(root, "index.ts"), "export const value = 1;\n");
+    const snapshot = await prepareWorkspaceSnapshot(testConfig(root));
+    roots.push(snapshot.root);
+
+    await expect(resolveWorkspaceSnapshotPath(snapshot.workspacePath)).resolves.toBe(snapshot.workspacePath);
+
+    // Rancher Desktop style: C:\Users\x is reported as /mnt/c/Users/x.
+    const daemonView = snapshot.workspacePath
+      .replace(/\\/g, "/")
+      .replace(/^([A-Za-z]):/, (_match, drive: string) => `/mnt/${drive.toLowerCase()}`);
+    await expect(resolveWorkspaceSnapshotPath(daemonView)).resolves.toBe(snapshot.workspacePath);
+
+    // Unknown snapshots and paths outside the managed base stay untouched.
+    await expect(resolveWorkspaceSnapshotPath(daemonView.replace(/snapshot-./, "snapshot-z"))).resolves.toBeUndefined();
+    await expect(resolveWorkspaceSnapshotPath(path.join(root, "workspace"))).resolves.toBeUndefined();
   });
 
   it("refuses to remove paths outside the managed snapshot base", async () => {

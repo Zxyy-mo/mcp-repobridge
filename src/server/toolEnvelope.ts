@@ -2,6 +2,14 @@ import { randomUUID } from "node:crypto";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { PolicyError, StructuredToolError } from "../policy/errors.js";
 
+// Docker CLI wording for "the configured sandbox is absent or stopped".
+const SANDBOX_NOT_RUNNING_PATTERN = /no such container|\bcontainer\b[^\n]*\bis not running/i;
+// Daemon unreachable: the unix-socket wording plus the generic TCP and
+// Windows named-pipe wording of the Docker CLI.
+const DOCKER_DAEMON_UNAVAILABLE_PATTERN =
+  /cannot connect to the docker daemon|failed to connect to the docker api|error during connect|docker daemon is running/i;
+const DOCKER_EXECUTABLE_MISSING_PATTERN = /spawn docker ENOENT|docker executable.*not found/i;
+
 export type ToolRecovery = {
   tool: string;
   arguments: Record<string, unknown>;
@@ -95,8 +103,14 @@ function deriveResultError(tool: string, data: unknown): ToolErrorBody | undefin
       retryable: false
     };
   }
-  if ((tool === "exec_container" || tool === "project_task_run") && (code !== 0 || timedOut)) {
-    if (/no such container/i.test(stderr)) {
+  // A command that exceeded its yield is still running as a task: it has no exit
+  // code yet and is reported as accepted, with the task poll as the next action.
+  if (
+    (tool === "exec_container" || tool === "project_task_run") &&
+    code !== undefined &&
+    (code !== 0 || timedOut)
+  ) {
+    if (SANDBOX_NOT_RUNNING_PATTERN.test(stderr)) {
       return {
         code: "SANDBOX_NOT_RUNNING",
         category: "runtime",
@@ -107,6 +121,24 @@ function deriveResultError(tool: string, data: unknown): ToolErrorBody | undefin
           arguments: {},
           reason: "Start the fixed configured sandbox, then retry the same command."
         }
+      };
+    }
+    // The task runner reports docker-level failures as failed tasks (stderr of
+    // a finished task) instead of throwing, so classify them here as well.
+    if (DOCKER_DAEMON_UNAVAILABLE_PATTERN.test(stderr)) {
+      return {
+        code: "DOCKER_UNAVAILABLE",
+        category: "runtime",
+        message: "The Docker daemon is unavailable to MCP RepoBridge.",
+        retryable: true
+      };
+    }
+    if (DOCKER_EXECUTABLE_MISSING_PATTERN.test(stderr)) {
+      return {
+        code: "DOCKER_UNAVAILABLE",
+        category: "runtime",
+        message: "The Docker executable is unavailable to MCP RepoBridge.",
+        retryable: false
       };
     }
     if (timedOut) {
@@ -175,7 +207,7 @@ function classifyThrownError(tool: string, error: unknown): ToolErrorBody {
       details: error.details
     };
   }
-  if (/no such container/i.test(message)) {
+  if (SANDBOX_NOT_RUNNING_PATTERN.test(message)) {
     return {
       code: "SANDBOX_NOT_RUNNING",
       category: "runtime",
@@ -188,7 +220,7 @@ function classifyThrownError(tool: string, error: unknown): ToolErrorBody {
       }
     };
   }
-  if (/cannot connect to the docker daemon|docker daemon is running/i.test(message)) {
+  if (DOCKER_DAEMON_UNAVAILABLE_PATTERN.test(message)) {
     return {
       code: "DOCKER_UNAVAILABLE",
       category: "runtime",
@@ -196,7 +228,7 @@ function classifyThrownError(tool: string, error: unknown): ToolErrorBody {
       retryable: true
     };
   }
-  if (/spawn docker ENOENT|docker executable.*not found/i.test(message)) {
+  if (DOCKER_EXECUTABLE_MISSING_PATTERN.test(message)) {
     return {
       code: "DOCKER_UNAVAILABLE",
       category: "runtime",
