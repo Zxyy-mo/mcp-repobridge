@@ -3,7 +3,6 @@ import type { RuntimeConfig } from "../config/config.js";
 import { validateCommand } from "../policy/commandPolicy.js";
 import { PolicyError } from "../policy/errors.js";
 import { writeAudit } from "../audit/auditLog.js";
-import { inspectSandboxState, startSandbox } from "../sandbox/dockerClient.js";
 import { runSandboxCommand } from "../sandbox/taskRunner.js";
 
 export async function execContainerTool(
@@ -21,7 +20,6 @@ export async function execContainerTool(
   }
 
   const started = Date.now();
-  let autoStarted = false;
   try {
     validateCommand(input.command, {
       mode: config.policy.execMode,
@@ -33,21 +31,7 @@ export async function execContainerTool(
     }
     const timeoutMs = Math.min(input.timeoutMs ?? config.sandbox.timeoutMs, config.sandbox.timeoutMs);
 
-    const state = await inspectSandboxState(config);
-    if (state.exists && !state.managed) {
-      throw new Error(`Refusing to execute in unmanaged container: ${config.sandbox.containerName}`);
-    }
-    if (config.sandbox.startMode === "on-demand") {
-      if (!state.running) {
-        const sandboxStart = await startSandbox(config);
-        if (sandboxStart.code !== 0) {
-          throw new Error(sandboxStart.stderr || sandboxStart.stdout || "Failed to start Docker sandbox");
-        }
-        autoStarted = true;
-      }
-    }
-
-    const result = await runSandboxCommand(config, {
+    const { autoStarted, ...result } = await runSandboxCommand(config, {
       command: input.command,
       workdir: safeWorkdir,
       timeoutMs,

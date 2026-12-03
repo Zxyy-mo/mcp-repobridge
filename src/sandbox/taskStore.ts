@@ -17,6 +17,8 @@ export type SandboxTask = {
   createdAt: string;
   updatedAt: string;
   timeoutMs: number;
+  dockerContainerId?: string;
+  dockerEndpointKey?: string;
   projectTask?: {
     name: string;
     kind: string;
@@ -79,7 +81,7 @@ export async function readSandboxTask(config: RuntimeConfig, taskId: string): Pr
   assertSandboxTaskId(taskId);
   const paths = await ensureSandboxTaskPaths(config);
   const record = JSON.parse(await readRegularFile(path.join(paths.tasksDir, `${taskId}.json`))) as SandboxTask;
-  assertSandboxTaskId(record.id);
+  if (record.id !== taskId) throw new PolicyError("Sandbox task id does not match its record");
   if (!SANDBOX_TASK_STATUSES.includes(record.status)) throw new PolicyError("Invalid sandbox task status");
   return record;
 }

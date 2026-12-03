@@ -6,11 +6,13 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Skeleton } from "@/components/ui/skeleton";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { CreateConnectorDialog } from "@/components/CreateConnectorDialog";
+import { ConnectorOAuthDialog } from "@/components/ConnectorOAuthDialog";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { RevealSecretDialog } from "@/components/RevealSecretDialog";
 import { useToast } from "@/components/Toaster";
 import {
   ApiError,
+  type ConnectorAuthMode,
   type ConnectorSummary,
   createConnector,
   listConnectors,
@@ -19,7 +21,7 @@ import {
   revokeConnector,
   rotateConnector
 } from "@/lib/api";
-import { Copy, LogOut, RefreshCw, RotateCw, Trash2 } from "lucide-react";
+import { Copy, KeyRound, LogOut, RefreshCw, RotateCw, Trash2 } from "lucide-react";
 
 type RevealState = { title: string; description: string; secret: string } | null;
 type PendingAction = { kind: "rotate" | "revoke"; connectorId: string } | null;
@@ -31,6 +33,7 @@ export function Dashboard({ onSignedOut }: { onSignedOut: () => void }) {
   const [creating, setCreating] = React.useState(false);
   const [reveal, setReveal] = React.useState<RevealState>(null);
   const [pending, setPending] = React.useState<PendingAction>(null);
+  const [oauthTarget, setOauthTarget] = React.useState<ConnectorSummary | null>(null);
   const [actionBusy, setActionBusy] = React.useState(false);
 
   const refresh = React.useCallback(async () => {
@@ -51,14 +54,14 @@ export function Dashboard({ onSignedOut }: { onSignedOut: () => void }) {
     void refresh();
   }, [refresh]);
 
-  async function handleCreate(label: string) {
+  async function handleCreate(label: string, authMode: ConnectorAuthMode) {
     setCreating(true);
     try {
-      const result = await createConnector(label);
+      const result = await createConnector(label, authMode);
       await refresh();
       setReveal({
         title: "Connector created",
-        description: `Set this as ${result.connectorId}'s pairing secret on the local runner. It will not be shown again.`,
+        description: `Set this as ${result.connectorId}'s pairing secret on the local runner (${result.authMode === "oauth" ? "OAuth 2.1 mode" : "Bearer mode"}). It will not be shown again.`,
         secret: result.pairingSecret
       });
     } catch (err) {
@@ -153,6 +156,7 @@ export function Dashboard({ onSignedOut }: { onSignedOut: () => void }) {
                 <TableHeader>
                   <TableRow>
                     <TableHead>Connector</TableHead>
+                    <TableHead>Auth</TableHead>
                     <TableHead>Status</TableHead>
                     <TableHead>Created</TableHead>
                     <TableHead>Rotated</TableHead>
@@ -166,6 +170,16 @@ export function Dashboard({ onSignedOut }: { onSignedOut: () => void }) {
                       <TableCell>
                         <div className="font-medium">{connector.label ?? connector.connectorId}</div>
                         <div className="font-mono text-xs text-muted-foreground">{connector.connectorId}</div>
+                      </TableCell>
+                      <TableCell>
+                        <Badge variant={connector.authMode === "oauth" ? "success" : "outline"}>
+                          {connector.authMode === "oauth" ? "OAuth 2.1" : "Bearer"}
+                        </Badge>
+                        {connector.authMode === "oauth" && (
+                          <div className="mt-1 text-xs text-muted-foreground">
+                            {connector.oauthGrantCount} active grant{connector.oauthGrantCount === 1 ? "" : "s"}
+                          </div>
+                        )}
                       </TableCell>
                       <TableCell>
                         {connector.runnerAttached ? (
@@ -184,6 +198,14 @@ export function Dashboard({ onSignedOut }: { onSignedOut: () => void }) {
                       <TableCell className="text-xs text-muted-foreground">{formatDate(connector.lastAttachAt)}</TableCell>
                       <TableCell>
                         <div className="flex justify-end gap-1">
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            aria-label="Manage OAuth and auth mode"
+                            onClick={() => setOauthTarget(connector)}
+                          >
+                            <KeyRound className="h-4 w-4" />
+                          </Button>
                           <Button variant="ghost" size="icon" aria-label="Copy MCP URL" onClick={() => void copyUrl(connector.connectorId)}>
                             <Copy className="h-4 w-4" />
                           </Button>
@@ -235,6 +257,20 @@ export function Dashboard({ onSignedOut }: { onSignedOut: () => void }) {
         title={reveal?.title ?? ""}
         description={reveal?.description ?? ""}
         secret={reveal?.secret ?? null}
+      />
+
+      <ConnectorOAuthDialog
+        connector={oauthTarget}
+        onClose={() => setOauthTarget(null)}
+        onChanged={() => void refresh()}
+        onModeRotatedSecret={(connectorId, authMode, pairingSecret) =>
+          setReveal({
+            title: `Authentication mode switched to ${authMode === "oauth" ? "OAuth 2.1" : "Bearer"}`,
+            description: `The previous runner for ${connectorId} was detached and its pairing secret rotated. Restart your local runner with this new secret and matching auth mode.`,
+            secret: pairingSecret
+          })
+        }
+        onSignedOut={onSignedOut}
       />
     </div>
   );

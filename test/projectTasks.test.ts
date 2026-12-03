@@ -38,6 +38,25 @@ describe("project tasks", () => {
     ]));
   });
 
+  it("skips linked and oversized task metadata", async () => {
+    const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "project-tasks-")));
+    const outside = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "project-tasks-")));
+    await fs.writeFile(path.join(outside, "package.json"), JSON.stringify({ scripts: { "outside-task": "test" } }));
+    await fs.writeFile(path.join(outside, "Makefile"), "outside-target:\n");
+    await fs.symlink(path.join(outside, "package.json"), path.join(root, "package.json"));
+    await fs.symlink(path.join(outside, "Makefile"), path.join(root, "Makefile"));
+    await expect(discoverProjectTasks(root)).resolves.toEqual([]);
+
+    await fs.unlink(path.join(root, "package.json"));
+    await fs.unlink(path.join(root, "Makefile"));
+    await fs.writeFile(path.join(root, "Makefile"), `oversized-make-target:\n${" ".repeat(1024 * 1024)}`);
+    await fs.writeFile(
+      path.join(root, "package.json"),
+      JSON.stringify({ scripts: { "oversized-package-task": "test" }, pad: "x".repeat(1024 * 1024) })
+    );
+    await expect(discoverProjectTasks(root)).resolves.toEqual([]);
+  });
+
   it("parses common compiler diagnostics into model-friendly fields", () => {
     const diagnostics = parseProjectDiagnostics([
       "src/app.ts:12:7: error: unexpected token",

@@ -1,6 +1,8 @@
 import fs from "node:fs/promises";
+import { execFile as execFileCallback } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import { describe, expect, it } from "vitest";
 import {
   codexTaskCancelTool,
@@ -9,10 +11,13 @@ import {
   codexTaskStatusTool,
   codexTaskTailTool
 } from "../src/tools/codexTasks.js";
-import { readCodexTask } from "../src/codexHandoff/taskStore.js";
+import { ensureQueuePaths, readCodexTask } from "../src/codexHandoff/taskStore.js";
 import { processNextCodexTask } from "../src/codexHandoff/worker.js";
 import { listWorkerHeartbeats } from "../src/codexHandoff/workerHeartbeat.js";
+import { captureGitWorkspaceState } from "../src/utils/workspaceRevision.js";
 import { testConfig } from "./helpers.js";
+
+const execFile = promisify(execFileCallback);
 
 describe("Codex handoff", () => {
   it("is disabled by default", async () => {
@@ -103,20 +108,53 @@ describe("Codex handoff", () => {
     })).rejects.toThrow(/Secret-like/);
   });
 
-  it("rejects queue directory symlink escapes", async () => {
+  it("keeps the executable task queue outside the workspace and ignores legacy task files", async () => {
     const root = await makeWorkspace();
-    const outside = await fs.mkdtemp(path.join(os.tmpdir(), "secure-mcp-codex-outside-"));
-    await fs.mkdir(path.join(root, ".secure-mcp", "codex-tasks"), { recursive: true });
-    await fs.symlink(outside, path.join(root, ".secure-mcp", "codex-tasks", "logs"));
+    const legacyQueue = path.join(root, ".secure-mcp", "codex-tasks");
     const config = testConfig(root, {
       audit: { enabled: false },
-      codexHandoff: { enabled: true }
+      codexHandoff: { enabled: true, queuePath: ".secure-mcp/codex-tasks" }
+    });
+    await fs.mkdir(path.join(legacyQueue, "tasks"), { recursive: true });
+    const taskId = "task_20261203T000000Z_abcd1234";
+    await fs.writeFile(path.join(legacyQueue, "tasks", `${taskId}.json`), JSON.stringify({ id: taskId, status: "queued" }));
+
+    expect(path.relative(root, (await ensureQueuePaths(config)).queueRoot)).toMatch(/^\.\./);
+    await expect(codexTaskListTool(config)).resolves.toMatchObject({ count: 0 });
+    await expect(processNextCodexTask(config)).resolves.toEqual({ processed: false });
+  });
+
+  it("rejects workspace queue overrides and symlinked private queue directories", async () => {
+    const root = await makeWorkspace();
+    const outside = await makeWorkspace();
+    const config = testConfig(root, {
+      audit: { enabled: false },
+      codexHandoff: { enabled: true, queuePath: path.join(root, "queue") }
     });
 
-    await expect(codexTaskCreateTool(config, {
-      title: "Symlink escape",
-      prompt: "This should not create a task."
-    })).rejects.toThrow(/realpath escapes/);
+    await expect(ensureQueuePaths(config)).rejects.toThrow(/outside the workspace/);
+    config.codexHandoff.queuePath = path.join(outside, "queue");
+    await fs.symlink(root, config.codexHandoff.queuePath);
+    await expect(ensureQueuePaths(config)).rejects.toThrow();
+  });
+
+  it("rejects linked task records and records that do not match their source", async () => {
+    const root = await makeWorkspace();
+    const config = testConfig(root, { audit: { enabled: false }, codexHandoff: { enabled: true } });
+    const created = await codexTaskCreateTool(config, { title: "Record check", prompt: "Do not execute." });
+    const { tasksDir } = await ensureQueuePaths(config);
+    const source = path.join(tasksDir, `${created.task.id}.json`);
+    const taskId = "task_20261203T000000Z_abcd1234";
+    const destination = path.join(tasksDir, `${taskId}.json`);
+    await fs.symlink(source, destination);
+    await expect(readCodexTask(config, taskId)).rejects.toThrow(/Invalid Codex task record/);
+    await fs.unlink(destination);
+    await fs.link(source, destination);
+    await expect(readCodexTask(config, taskId)).rejects.toThrow(/Invalid Codex task record/);
+    await fs.unlink(destination);
+    await fs.copyFile(source, destination);
+    await expect(readCodexTask(config, taskId)).rejects.toThrow(/does not match/);
+    await expect(codexTaskListTool(config)).resolves.toMatchObject({ count: 1 });
   });
 
   it("does not follow a replaced Codex log symlink", async () => {
@@ -131,7 +169,7 @@ describe("Codex handoff", () => {
       title: "Log safety",
       prompt: "Do not run this task."
     });
-    const logPath = path.join(root, config.codexHandoff.queuePath, "logs", `${created.task.id}.log`);
+    const logPath = path.join((await ensureQueuePaths(config)).logsDir, `${created.task.id}.log`);
     await fs.symlink(outside, logPath);
 
     await expect(codexTaskTailTool(config, { taskId: created.task.id })).rejects.toThrow();
@@ -219,6 +257,74 @@ describe("Codex handoff", () => {
       expect.objectContaining({ path: "app.ts", reason: "content_changed" })
     ]);
     expect(task.result?.stdoutTail).not.toContain("should-not-run");
+  });
+
+  it("fails safely when a relevant file's parent becomes a symlink", async () => {
+    const root = await makeWorkspace();
+    const outside = await makeWorkspace();
+    await fs.mkdir(path.join(root, "src"));
+    await fs.writeFile(path.join(root, "src", "app.ts"), "same content\n");
+    await fs.writeFile(path.join(outside, "app.ts"), "same content\n");
+    const config = testConfig(root, {
+      audit: { enabled: false },
+      codexHandoff: { enabled: true, codexCommand: process.execPath, codexArgs: ["-e", ""] }
+    });
+    const created = await codexTaskCreateTool(config, {
+      title: "Relevant file safety",
+      prompt: "Update app.",
+      relevantFiles: ["src/app.ts"]
+    });
+    await fs.rename(path.join(root, "src"), path.join(root, "previous-src"));
+    await fs.symlink(outside, path.join(root, "src"));
+
+    await expect(processNextCodexTask(config)).resolves.toMatchObject({ status: "failed" });
+    expect((await readCodexTask(config, created.task.id)).result?.contextDrift).toMatchObject([
+      { path: "src/app.ts", reason: "missing_or_unreadable" }
+    ]);
+  });
+
+  it("captures local Git changes without loading repository-defined drivers", async () => {
+    const root = await makeWorkspace();
+    const git = (args: string[]) => execFile("git", ["-C", root, ...args]);
+    await git(["init", "--quiet"]);
+    await fs.writeFile(path.join(root, "tracked.txt"), "original\n");
+    await git(["add", "tracked.txt"]);
+    await git(["-c", "user.name=Test", "-c", "user.email=test@example.test", "-c", "commit.gpgsign=false",
+      "commit", "--quiet", "-m", "Initial commit"]);
+    const head = (await git(["rev-parse", "HEAD"])).stdout.trim();
+    await fs.writeFile(path.join(root, "staged.txt"), "staged content\n");
+    await git(["add", "staged.txt"]);
+    await git(["config", "filter.bridgeFixture.required", "true"]);
+    await fs.writeFile(path.join(root, ".gitattributes"), "tracked.txt filter=bridgeFixture\n");
+    await fs.writeFile(path.join(root, "tracked.txt"), "updated content\n");
+    const index = await fs.readFile(path.join(root, ".git", "index"));
+
+    const state = await captureGitWorkspaceState(root);
+
+    expect(state).toMatchObject({ head, changes: [".gitattributes", "staged.txt", "tracked.txt"] });
+    expect(state?.diffStat).toContain("tracked.txt");
+    expect(state?.diffStat).toContain("staged.txt");
+    expect(await fs.readFile(path.join(root, ".git", "index"))).toEqual(index);
+  });
+
+  it("captures a linked Git worktree only when its metadata belongs to the workspace", async () => {
+    const root = await makeWorkspace();
+    const linked = await makeWorkspace();
+    const unrelated = await makeWorkspace();
+    const git = (args: string[]) => execFile("git", ["-C", root, ...args]);
+    await git(["init", "--quiet"]);
+    await git(["-c", "user.name=Test", "-c", "user.email=test@example.test", "-c", "commit.gpgsign=false",
+      "commit", "--allow-empty", "--quiet", "-m", "Initial commit"]);
+    await git(["pack-refs", "--all"]);
+    await git(["worktree", "add", "--quiet", "--detach", linked]);
+
+    const head = (await git(["rev-parse", "HEAD"])).stdout.trim();
+    await fs.writeFile(path.join(linked, "new.txt"), "worktree content\n");
+    await fs.copyFile(path.join(linked, ".git"), path.join(unrelated, ".git"));
+
+    await expect(captureGitWorkspaceState(root)).resolves.toMatchObject({ head, changes: [] });
+    await expect(captureGitWorkspaceState(linked)).resolves.toMatchObject({ head, changes: ["new.txt"] });
+    await expect(captureGitWorkspaceState(unrelated)).resolves.toBeUndefined();
   });
 
   it("cooperatively cancels a running local worker task", async () => {

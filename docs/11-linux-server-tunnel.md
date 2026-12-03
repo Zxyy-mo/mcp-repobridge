@@ -203,11 +203,11 @@ npm run --silent bridge -- start \
   --codex-handoff true
 ```
 
-Then run the worker in another server terminal:
+Then run the `codexWorkerCommand` printed by the bridge in another terminal. It uses the generated configuration path:
 
 ```bash
 npm run --silent codex-worker -- \
-  --config "$HOME/mcp-workspaces/project/.secure-mcp/runtime.config.json"
+  --config "<configPath from bridge start>"
 ```
 
 Only enable this if the server has Codex installed and authenticated, and if you
@@ -239,10 +239,10 @@ produce a new URL, so ChatGPT may need to be updated after restart.
 For a stable URL, use a named Cloudflare Tunnel or another managed reverse proxy,
 then run the bridge with `--tunnel external --public-base-url <base-url>`.
 
-Logs and generated config are stored under:
+By default, logs and generated configuration live in the service state directory for the project:
 
 ```text
-<project-root>/.secure-mcp/
+~/.local/state/mcp-repobridge/projects/<workspace-hash>/
 ```
 
 Important files:
@@ -256,6 +256,8 @@ cloudflared.out.log
 cloudflared.err.log
 audit.log
 ```
+
+The `MCP_REPOBRIDGE_STATE_DIR` environment variable overrides the default service state root. The strict read-only profile disables audit logging and the audit tail tool.
 
 ## Cleanup
 

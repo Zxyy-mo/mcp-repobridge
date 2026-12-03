@@ -37,12 +37,54 @@ export type ToolEnvelope = {
   error?: ToolErrorBody;
 };
 
-export async function safeToolCall(tool: string, call: () => Promise<unknown>): Promise<CallToolResult> {
+export type ToolResultMode = "summary-only" | "text-and-structured";
+
+export type SafeToolCallOptions = {
+  resultMode?: ToolResultMode;
+  maxTextBytes?: number;
+  maxStructuredBytes?: number;
+  registeredTools?: ReadonlySet<string>;
+};
+
+const DEFAULT_MAX_TEXT_BYTES = 512 * 1024;
+const DEFAULT_MAX_STRUCTURED_BYTES = 8 * 1024 * 1024;
+
+function filterRecovery(
+  recovery: ToolRecovery | undefined,
+  registeredTools?: ReadonlySet<string>
+): ToolRecovery | undefined {
+  if (!recovery) return undefined;
+  if (registeredTools && !registeredTools.has(recovery.tool)) {
+    return undefined;
+  }
+  return recovery;
+}
+
+function sanitizeErrorRecovery(
+  errorBody: ToolErrorBody,
+  registeredTools?: ReadonlySet<string>
+): ToolErrorBody {
+  if (!errorBody.recovery) return errorBody;
+  const recovery = filterRecovery(errorBody.recovery, registeredTools);
+  if (recovery) return errorBody;
+  const { recovery: _dropped, ...rest } = errorBody;
+  return rest;
+}
+
+export async function safeToolCall(
+  tool: string,
+  call: () => Promise<unknown>,
+  options?: SafeToolCallOptions
+): Promise<CallToolResult> {
   const started = Date.now();
   const requestId = `req_${randomUUID()}`;
+  const registeredTools = options?.registeredTools;
   try {
     const data = await call();
-    const derivedError = deriveResultError(tool, data);
+    const rawDerivedError = deriveResultError(tool, data);
+    const derivedError = rawDerivedError
+      ? sanitizeErrorRecovery(rawDerivedError, registeredTools)
+      : undefined;
     const envelope: ToolEnvelope = derivedError
       ? {
         status: "failed",
@@ -55,27 +97,93 @@ export async function safeToolCall(tool: string, call: () => Promise<unknown>): 
         status: isRecord(data) && data.accepted === true ? "accepted" : "succeeded",
         data,
         meta: { requestId, tool, durationMs: Date.now() - started },
-        nextAction: deriveNextAction(tool, data)
+        nextAction: filterRecovery(deriveNextAction(tool, data), registeredTools)
       };
-    return envelopeResult(envelope);
+    return envelopeResult(envelope, options);
   } catch (error) {
-    const classified = classifyThrownError(tool, error);
+    const classified = sanitizeErrorRecovery(classifyThrownError(tool, error), registeredTools);
     const envelope: ToolEnvelope = {
       status: "failed",
       meta: { requestId, tool, durationMs: Date.now() - started },
       nextAction: classified.recovery,
       error: classified
     };
-    return envelopeResult(envelope);
+    return envelopeResult(envelope, options);
   }
 }
 
-export function envelopeResult(envelope: ToolEnvelope): CallToolResult {
+export function envelopeResult(envelope: ToolEnvelope, options?: SafeToolCallOptions): CallToolResult {
+  const maxStructuredBytes = Math.max(1024, options?.maxStructuredBytes ?? DEFAULT_MAX_STRUCTURED_BYTES);
+  const boundedEnvelope = boundStructuredEnvelope(envelope, maxStructuredBytes);
+  const resultMode = options?.resultMode ?? "summary-only";
+  const maxTextBytes = options?.maxTextBytes ?? DEFAULT_MAX_TEXT_BYTES;
+  const text = resultMode === "text-and-structured"
+    ? formatTextAndStructured(boundedEnvelope, maxTextBytes)
+    : utf8Prefix(summarizeEnvelope(boundedEnvelope), maxTextBytes);
   return {
-    content: [{ type: "text", text: summarizeEnvelope(envelope) }],
-    structuredContent: envelope,
-    isError: envelope.status === "failed"
+    content: [{ type: "text", text }],
+    structuredContent: boundedEnvelope,
+    isError: boundedEnvelope.status === "failed"
   };
+}
+
+function boundStructuredEnvelope(envelope: ToolEnvelope, maxBytes: number): ToolEnvelope {
+  let error: ToolErrorBody;
+  try {
+    if (Buffer.byteLength(JSON.stringify(envelope), "utf8") <= maxBytes) return envelope;
+    error = {
+      code: "RESULT_BUDGET_EXCEEDED",
+      category: "execution",
+      message: "Tool result exceeds the structured output limit. Request a smaller result.",
+      retryable: false
+    };
+  } catch {
+    error = {
+      code: "INVALID_TOOL_RESULT",
+      category: "internal",
+      message: "Tool result could not be serialized.",
+      retryable: false
+    };
+  }
+  return { status: "failed", meta: envelope.meta, error };
+}
+
+function formatTextAndStructured(envelope: ToolEnvelope, maxTextBytes: number): string {
+  const summary = summarizeEnvelope(envelope);
+  const payloadObject: Record<string, unknown> = {
+    status: envelope.status
+  };
+  if (envelope.data !== undefined) {
+    payloadObject.data = envelope.data;
+  }
+  if (envelope.nextAction !== undefined) {
+    payloadObject.nextAction = envelope.nextAction;
+  }
+  if (envelope.error !== undefined) {
+    payloadObject.error = envelope.error;
+  }
+
+  let serializedPayload: string;
+  try {
+    serializedPayload = JSON.stringify(payloadObject, null, 2);
+  } catch {
+    return utf8Prefix(summary, maxTextBytes);
+  }
+
+  const combined = `${summary}\n\n${serializedPayload}`;
+  if (Buffer.byteLength(combined, "utf8") <= maxTextBytes) {
+    return combined;
+  }
+  const suffix = "\n... [text payload truncated; inspect structuredContent or narrow offset/limit]";
+  const budget = maxTextBytes - Buffer.byteLength(suffix, "utf8");
+  return budget < 0 ? utf8Prefix(summary, maxTextBytes) : `${utf8Prefix(combined, budget)}${suffix}`;
+}
+
+function utf8Prefix(text: string, limit: number): string {
+  const encoded = Buffer.from(text, "utf8");
+  let end = Math.max(0, Math.min(limit, encoded.length));
+  while (end > 0 && (encoded[end] & 0xc0) === 0x80) end -= 1;
+  return encoded.toString("utf8", 0, end);
 }
 
 function deriveResultError(tool: string, data: unknown): ToolErrorBody | undefined {

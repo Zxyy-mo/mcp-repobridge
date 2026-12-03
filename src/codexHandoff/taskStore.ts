@@ -1,63 +1,21 @@
 import fs from "node:fs/promises";
-import { constants } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
+import { z } from "zod";
 import type { RuntimeConfig } from "../config/config.js";
 import { PolicyError } from "../policy/errors.js";
 import { assertNotSecretLike, resolveWorkspacePath } from "../policy/pathPolicy.js";
+import { isMissingFile, openRegularFile, readBoundedFile } from "../utils/safeFile.js";
+import { projectServiceStatePath } from "../utils/serviceState.js";
 import { captureGitWorkspaceState, sha256File } from "../utils/workspaceRevision.js";
+import { ensurePrivateHandoffDirectory, readPrivateStateFile, writePrivateStateFile } from "./privateState.js";
 
 export const CODEX_TASK_STATUSES = ["queued", "running", "succeeded", "failed", "canceled"] as const;
 export type CodexTaskStatus = typeof CODEX_TASK_STATUSES[number];
 export type CodexTaskPriority = "low" | "normal" | "high";
 
-export type CodexTask = {
-  schemaVersion: 1;
-  id: string;
-  status: CodexTaskStatus;
-  title: string;
-  prompt: string;
-  acceptanceCriteria: string[];
-  relevantFiles: string[];
-  priority: CodexTaskPriority;
-  createdAt: string;
-  updatedAt: string;
-  createdBy: "mcp";
-  attempts: number;
-  idempotencyKey?: string;
-  baseline: {
-    capturedAt: string;
-    gitHead?: string;
-    workspaceChanges: string[];
-    relevantFiles: Array<{ path: string; sha256: string; size: number; mtimeMs: number }>;
-  };
-  worker?: {
-    workerId: string;
-    pid?: number;
-    startedAt: string;
-    command: string;
-    args: string[];
-  };
-  result?: {
-    finishedAt: string;
-    exitCode: number | null;
-    signal: NodeJS.Signals | null;
-    timedOut: boolean;
-    truncated: boolean;
-    canceled: boolean;
-    stdoutTail: string;
-    stderrTail: string;
-    logPath: string;
-    changedFiles: string[];
-    preexistingChanges: string[];
-    diffStat?: string;
-    contextDrift?: Array<{ path: string; expectedSha256: string; actualSha256?: string; reason: string }>;
-  };
-  cancellation?: {
-    requestedAt: string;
-    reason?: string;
-  };
-};
+export type CodexTask = z.output<typeof TaskEnvelopeSchema>["task"];
 
 export type CodexTaskView = Omit<CodexTask, "prompt"> & {
   promptPreview: string;
@@ -74,6 +32,7 @@ export type CreateCodexTaskInput = {
 };
 
 export type CodexTaskQueuePaths = {
+  workspaceRoot: string;
   queueRoot: string;
   tasksDir: string;
   logsDir: string;
@@ -82,8 +41,80 @@ export type CodexTaskQueuePaths = {
 };
 
 const TASK_ID_PATTERN = /^task_[0-9]{8}T[0-9]{6}Z_[a-f0-9]{8}$/;
+const SHA256_PATTERN = /^[a-f0-9]{64}$/;
+const LEGACY_QUEUE_PATH = ".secure-mcp/codex-tasks";
+const MIN_TASK_RECORD_READ_BYTES = 8 * 1024 * 1024;
 const TERMINAL_STATUSES = new Set<CodexTaskStatus>(["succeeded", "failed", "canceled"]);
 const idempotencyLocks = new Map<string, Promise<void>>();
+
+const RelativeWorkspaceFile = z.string().refine((file) =>
+  !file.includes("\\") && !file.includes("\0") && !path.posix.isAbsolute(file) &&
+  !path.win32.isAbsolute(file) && file.split("/").every((part) => part && part !== "." && part !== ".."));
+const TaskEnvelopeSchema = z.object({
+  workspaceId: z.string().regex(SHA256_PATTERN),
+  task: z.object({
+    schemaVersion: z.literal(1),
+    id: z.string().regex(TASK_ID_PATTERN),
+    status: z.enum(CODEX_TASK_STATUSES),
+    title: z.string().min(1),
+    prompt: z.string().min(1),
+    acceptanceCriteria: z.array(z.string()).max(20),
+    relevantFiles: z.array(RelativeWorkspaceFile).max(50),
+    priority: z.enum(["low", "normal", "high"]),
+    createdAt: z.iso.datetime(),
+    updatedAt: z.iso.datetime(),
+    createdBy: z.literal("mcp"),
+    attempts: z.number().int().nonnegative(),
+    idempotencyKey: z.string().optional(),
+    baseline: z.object({
+      capturedAt: z.iso.datetime(),
+      gitHead: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/).optional(),
+      workspaceChanges: z.array(z.string()),
+      relevantFiles: z.array(z.object({
+        path: RelativeWorkspaceFile,
+        sha256: z.string().regex(SHA256_PATTERN),
+        size: z.number().int().nonnegative(),
+        mtimeMs: z.number()
+      })).max(50)
+    }),
+    worker: z.object({
+      workerId: z.string(),
+      pid: z.number().int().optional(),
+      startedAt: z.iso.datetime(),
+      command: z.string(),
+      args: z.array(z.string())
+    }).optional(),
+    result: z.object({
+      finishedAt: z.iso.datetime(),
+      exitCode: z.number().int().nullable(),
+      signal: z.custom<NodeJS.Signals>((signal) =>
+        typeof signal === "string" && Object.hasOwn(os.constants.signals, signal)).nullable(),
+      timedOut: z.boolean(),
+      truncated: z.boolean(),
+      canceled: z.boolean(),
+      stdoutTail: z.string(),
+      stderrTail: z.string(),
+      logPath: z.string(),
+      changedFiles: z.array(z.string()),
+      preexistingChanges: z.array(z.string()),
+      diffStat: z.string().optional(),
+      contextDrift: z.array(z.object({
+        path: RelativeWorkspaceFile,
+        expectedSha256: z.string().regex(SHA256_PATTERN),
+        actualSha256: z.string().regex(SHA256_PATTERN).optional(),
+        reason: z.string()
+      })).optional()
+    }).optional(),
+    cancellation: z.object({
+      requestedAt: z.iso.datetime(),
+      reason: z.string().optional()
+    }).optional()
+  })
+});
+const IdempotencyRecordSchema = z.object({
+  taskId: z.string().regex(TASK_ID_PATTERN),
+  requestDigest: z.string().regex(SHA256_PATTERN)
+});
 
 export async function createCodexTask(
   config: RuntimeConfig,
@@ -146,9 +177,10 @@ async function createCodexTaskUnlocked(
     }
   }
   const git = await captureGitWorkspaceState(config.workspace.root);
+  const workspaceRoot = await fs.realpath(config.workspace.root);
   const relevantFileSnapshots = await Promise.all(relevantFiles.map(async (file) => ({
     path: file,
-    ...await sha256File(path.join(config.workspace.root, file), config.workspace.maxHashBytes)
+    ...await sha256File(path.join(workspaceRoot, file), config.workspace.maxHashBytes)
   })));
   const now = new Date().toISOString();
   const task: CodexTask = {
@@ -184,7 +216,7 @@ export async function listCodexTasks(
   input: { status?: CodexTaskStatus; limit?: number } = {}
 ): Promise<CodexTask[]> {
   ensureHandoffEnabled(config);
-  const { tasksDir } = await ensureQueuePaths(config);
+  const { tasksDir, workspaceRoot } = await ensureQueuePaths(config);
   let entries: string[];
   try {
     entries = await fs.readdir(tasksDir);
@@ -192,11 +224,18 @@ export async function listCodexTasks(
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
     throw error;
   }
-  const tasks = await Promise.all(
-    entries
-      .filter((entry) => entry.endsWith(".json"))
-      .map(async (entry) => readTaskFile(path.join(tasksDir, entry)))
-  );
+  const tasks: CodexTask[] = [];
+  for (const entry of entries) {
+    if (!entry.endsWith(".json")) continue;
+    const taskId = entry.slice(0, -5);
+    if (!TASK_ID_PATTERN.test(taskId)) continue;
+    try {
+      tasks.push(await readTaskFile(config, workspaceRoot, tasksDir, taskId));
+    } catch (error) {
+      if (!(error instanceof PolicyError) && !isMissingFile(error)) throw error;
+      // An invalid record must not be claimable or block other queued work.
+    }
+  }
   const limit = Math.min(input.limit ?? config.codexHandoff.maxTasksListed, config.codexHandoff.maxTasksListed);
   return tasks
     .filter((task) => !input.status || task.status === input.status)
@@ -207,7 +246,8 @@ export async function listCodexTasks(
 export async function readCodexTask(config: RuntimeConfig, taskId: string): Promise<CodexTask> {
   ensureHandoffEnabled(config);
   assertValidTaskId(taskId);
-  return readTaskFile(await taskPath(config, taskId));
+  const { tasksDir, workspaceRoot } = await ensureQueuePaths(config);
+  return readTaskFile(config, workspaceRoot, tasksDir, taskId);
 }
 
 export async function cancelCodexTask(config: RuntimeConfig, taskId: string, reason?: string): Promise<CodexTask> {
@@ -277,10 +317,8 @@ export async function writeCodexTaskLog(config: RuntimeConfig, taskId: string, c
   assertValidTaskId(taskId);
   const { logsDir } = await ensureQueuePaths(config);
   const logPath = path.join(logsDir, `${taskId}.log`);
-  const tempPath = path.join(logsDir, `.${taskId}.${process.pid}.${Date.now()}.tmp`);
-  await fs.writeFile(tempPath, content, { encoding: "utf8", mode: 0o600 });
-  await fs.rename(tempPath, logPath);
-  return path.relative(config.workspace.root, logPath).replace(/\\/g, "/");
+  await writePrivateStateFile(logPath, content);
+  return `logs/${taskId}.log`;
 }
 
 export async function tailCodexTaskLog(
@@ -300,23 +338,21 @@ export async function tailCodexTaskLog(
   const { logsDir } = await ensureQueuePaths(config);
   const logPath = path.join(logsDir, `${taskId}.log`);
   const maxBytes = Math.min(input.bytes ?? config.codexHandoff.maxResultBytes, config.codexHandoff.maxResultBytes);
-  let data: Buffer;
   if (input.offset !== undefined && input.offset < 0) throw new PolicyError("Codex task log offset must be non-negative");
   try {
-    const handle = await fs.open(logPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const handle = await openRegularFile(logPath, { privateOwner: true, singleLink: true });
     try {
       const stat = await handle.stat();
-      if (!stat.isFile()) throw new PolicyError("Codex task log is not a regular file");
       const start = input.offset === undefined
         ? Math.max(0, stat.size - maxBytes)
         : Math.min(input.offset, stat.size);
       const bytesToRead = Math.min(maxBytes, stat.size - start);
-      data = Buffer.alloc(bytesToRead);
-      const { bytesRead } = await handle.read(data, 0, data.length, start);
+      const data = await readBoundedFile(handle, bytesToRead, start);
+      const bytesRead = data.length;
       const end = start + bytesRead;
       return {
         taskId,
-        content: data.subarray(0, bytesRead).toString("utf8"),
+        content: data.toString("utf8"),
         offset: start,
         nextOffset: end,
         totalBytes: stat.size,
@@ -359,10 +395,11 @@ export function ensureHandoffEnabled(config: RuntimeConfig): void {
 }
 
 async function normalizeRelevantFiles(config: RuntimeConfig, requestedFiles: string[]): Promise<string[]> {
+  const workspaceRoot = await fs.realpath(config.workspace.root);
   const normalized = new Set<string>();
   for (const requestedFile of requestedFiles.slice(0, 50)) {
-    const resolved = await resolveWorkspacePath(config.workspace.root, requestedFile);
-    assertNotSecretLike(config.workspace.root, resolved);
+    const resolved = await resolveWorkspacePath(workspaceRoot, requestedFile);
+    assertNotSecretLike(workspaceRoot, resolved);
     const stat = await fs.stat(resolved);
     if (!stat.isFile()) {
       throw new PolicyError(`Codex relevant file must be a regular file: ${requestedFile}`);
@@ -372,7 +409,11 @@ async function normalizeRelevantFiles(config: RuntimeConfig, requestedFiles: str
         `Codex relevant file exceeds the ${config.workspace.maxHashBytes} byte snapshot limit: ${requestedFile}`
       );
     }
-    normalized.add(path.relative(config.workspace.root, resolved).replace(/\\/g, "/"));
+    const file = path.relative(workspaceRoot, resolved).split(path.sep).join("/");
+    if (!RelativeWorkspaceFile.safeParse(file).success) {
+      throw new PolicyError("Codex relevant file has an unsupported path");
+    }
+    normalized.add(file);
   }
   return [...normalized].sort();
 }
@@ -392,7 +433,8 @@ async function readIdempotencyRecord(
 ): Promise<{ taskId: string; requestDigest: string } | undefined> {
   const { idempotencyDir } = await ensureQueuePaths(config);
   try {
-    return JSON.parse(await readRegularFile(path.join(idempotencyDir, `${idempotencyFileId(key)}.json`)));
+    const content = await readPrivateStateFile(path.join(idempotencyDir, `${idempotencyFileId(key)}.json`), 1024);
+    return IdempotencyRecordSchema.parse(JSON.parse(content));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw error;
@@ -406,99 +448,71 @@ async function writeIdempotencyRecord(
 ): Promise<void> {
   const { idempotencyDir } = await ensureQueuePaths(config);
   const destination = path.join(idempotencyDir, `${idempotencyFileId(key)}.json`);
-  const temporary = path.join(idempotencyDir, `.${idempotencyFileId(key)}.${process.pid}.${Date.now()}.tmp`);
-  await fs.writeFile(temporary, `${JSON.stringify(record)}\n`, { mode: 0o600 });
-  await fs.rename(temporary, destination);
+  await writePrivateStateFile(destination, `${JSON.stringify(record)}\n`);
 }
 
 function idempotencyFileId(key: string): string {
-  return createHash("sha256").update(key).digest("hex").slice(0, 32);
-}
-
-async function taskPath(config: RuntimeConfig, taskId: string): Promise<string> {
-  const { tasksDir } = await ensureQueuePaths(config);
-  return path.join(tasksDir, `${taskId}.json`);
+  return workspaceId(key).slice(0, 32);
 }
 
 async function writeTask(config: RuntimeConfig, task: CodexTask): Promise<void> {
-  const { tasksDir } = await ensureQueuePaths(config);
+  const { tasksDir, workspaceRoot } = await ensureQueuePaths(config);
   const destination = path.join(tasksDir, `${task.id}.json`);
-  const tempPath = path.join(tasksDir, `.${task.id}.${process.pid}.${Date.now()}.tmp`);
-  await fs.writeFile(tempPath, `${JSON.stringify(task, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
-  await fs.rename(tempPath, destination);
+  const record = `${JSON.stringify({ workspaceId: workspaceId(workspaceRoot), task })}\n`;
+  if (Buffer.byteLength(record, "utf8") > maxTaskRecordBytes(config)) {
+    throw new PolicyError("Codex task record is too large");
+  }
+  await writePrivateStateFile(destination, record);
 }
 
-async function readTaskFile(filePath: string): Promise<CodexTask> {
-  const task = JSON.parse(await readRegularFile(filePath)) as CodexTask;
-  assertValidTaskId(task.id);
-  if (!CODEX_TASK_STATUSES.includes(task.status)) {
-    throw new PolicyError(`Invalid Codex task status: ${task.status}`);
+async function readTaskFile(
+  config: RuntimeConfig,
+  workspaceRoot: string,
+  tasksDir: string,
+  taskId: string
+): Promise<CodexTask> {
+  try {
+    const content = await readPrivateStateFile(path.join(tasksDir, `${taskId}.json`), maxTaskRecordBytes(config));
+    const record = TaskEnvelopeSchema.parse(JSON.parse(content));
+    if (record.workspaceId !== workspaceId(workspaceRoot) || record.task.id !== taskId) {
+      throw new PolicyError("Codex task record does not match this workspace and task id");
+    }
+    return record.task;
+  } catch (error) {
+    if (isMissingFile(error) || error instanceof PolicyError) throw error;
+    throw new PolicyError("Invalid Codex task record");
   }
-  return task;
+}
+
+function maxTaskRecordBytes(config: RuntimeConfig): number {
+  return Math.max(
+    MIN_TASK_RECORD_READ_BYTES,
+    8 * (config.codexHandoff.maxPromptBytes + 2 * config.codexHandoff.maxResultBytes)
+  );
 }
 
 export async function ensureQueuePaths(config: RuntimeConfig): Promise<CodexTaskQueuePaths> {
+  ensureHandoffEnabled(config);
   const workspaceRoot = await fs.realpath(config.workspace.root);
-  const queueRoot = path.resolve(workspaceRoot, config.codexHandoff.queuePath);
-  assertInsideWorkspace(workspaceRoot, queueRoot, "Codex queue path escapes workspace");
-  await assertExistingAncestorInside(workspaceRoot, queueRoot);
+  const requested = config.codexHandoff.queuePath;
+  if (requested && requested !== LEGACY_QUEUE_PATH && !path.isAbsolute(requested)) {
+    throw new PolicyError("Codex queue path must be absolute and outside the workspace");
+  }
+  const queueRoot = requested && requested !== LEGACY_QUEUE_PATH
+    ? path.resolve(requested)
+    : projectServiceStatePath(workspaceRoot, "codex-tasks");
+  await ensurePrivateHandoffDirectory(workspaceRoot, queueRoot);
   const tasksDir = path.join(queueRoot, "tasks");
   const logsDir = path.join(queueRoot, "logs");
   const heartbeatsDir = path.join(queueRoot, "worker-heartbeats");
   const idempotencyDir = path.join(queueRoot, "idempotency");
-  await fs.mkdir(tasksDir, { recursive: true, mode: 0o700 });
-  await fs.mkdir(logsDir, { recursive: true, mode: 0o700 });
-  await fs.mkdir(heartbeatsDir, { recursive: true, mode: 0o700 });
-  await fs.mkdir(idempotencyDir, { recursive: true, mode: 0o700 });
-  const realQueueRoot = await fs.realpath(queueRoot);
-  assertInsideWorkspace(workspaceRoot, realQueueRoot, "Codex queue realpath escapes workspace");
-  const realTasksDir = await fs.realpath(tasksDir);
-  const realLogsDir = await fs.realpath(logsDir);
-  const realHeartbeatsDir = await fs.realpath(heartbeatsDir);
-  const realIdempotencyDir = await fs.realpath(idempotencyDir);
-  assertInsideWorkspace(workspaceRoot, realTasksDir, "Codex task directory realpath escapes workspace");
-  assertInsideWorkspace(workspaceRoot, realLogsDir, "Codex log directory realpath escapes workspace");
-  assertInsideWorkspace(workspaceRoot, realHeartbeatsDir, "Codex heartbeat directory realpath escapes workspace");
-  assertInsideWorkspace(workspaceRoot, realIdempotencyDir, "Codex idempotency directory realpath escapes workspace");
-  await Promise.all([realQueueRoot, realTasksDir, realLogsDir, realHeartbeatsDir, realIdempotencyDir]
-    .map((candidate) => fs.chmod(candidate, 0o700)));
-  return { queueRoot, tasksDir, logsDir, heartbeatsDir, idempotencyDir };
+  await Promise.all([tasksDir, logsDir, heartbeatsDir, idempotencyDir]
+    .map((directory) => ensurePrivateHandoffDirectory(workspaceRoot, directory)));
+  return { workspaceRoot, queueRoot, tasksDir, logsDir, heartbeatsDir, idempotencyDir };
 }
 
-async function readRegularFile(filePath: string): Promise<string> {
-  const handle = await fs.open(filePath, constants.O_RDONLY | constants.O_NOFOLLOW);
-  try {
-    const stat = await handle.stat();
-    if (!stat.isFile()) throw new PolicyError("Codex state file is not a regular file");
-    return await handle.readFile("utf8");
-  } finally {
-    await handle.close();
-  }
-}
-
-function assertInsideWorkspace(workspaceRoot: string, candidate: string, message: string): void {
-  const relative = path.relative(workspaceRoot, candidate);
-  if (relative.startsWith("..") || path.isAbsolute(relative)) {
-    throw new PolicyError(message);
-  }
-}
-
-async function assertExistingAncestorInside(workspaceRoot: string, candidate: string): Promise<void> {
-  let current = candidate;
-  while (true) {
-    try {
-      const realCurrent = await fs.realpath(current);
-      assertInsideWorkspace(workspaceRoot, realCurrent, "Codex queue ancestor realpath escapes workspace");
-      return;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
-    const parent = path.dirname(current);
-    if (parent === current) {
-      throw new PolicyError("Codex queue path has no existing workspace ancestor");
-    }
-    current = parent;
-  }
+function workspaceId(value: string): string {
+  return createHash("sha256").update(value).digest("hex");
 }
 
 function makeTaskId(): string {

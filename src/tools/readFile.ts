@@ -1,10 +1,9 @@
-import fs from "node:fs/promises";
-import { constants } from "node:fs";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import type { RuntimeConfig } from "../config/config.js";
 import { auditToolCall } from "../audit/auditLog.js";
-import { assertNotSecretLike, resolveWorkspacePath } from "../policy/pathPolicy.js";
+import { resolveWorkspacePath } from "../policy/pathPolicy.js";
+import { openRegularFile } from "../utils/safeFile.js";
 
 export async function readFileTool(config: RuntimeConfig, input: { path: string; offset?: number; limit?: number }) {
   return auditToolCall(config, "read_file", {
@@ -12,7 +11,14 @@ export async function readFileTool(config: RuntimeConfig, input: { path: string;
     offset: input.offset ?? 0,
     limit: input.limit ?? config.workspace.maxReadBytes
   }, async () => readFileRange(config, input), (result) => ({
-    stdoutBytes: result.bytesRead
+    stdoutBytes: result.bytesRead,
+    resultSummary: {
+      workspaceRelative: result.workspaceRelative,
+      bytesRead: result.bytesRead,
+      totalBytes: result.totalBytes,
+      truncated: result.truncated,
+      hashStatus: result.hashStatus
+    }
   }));
 }
 
@@ -20,15 +26,15 @@ export async function readFileRange(
   config: RuntimeConfig,
   input: { path: string; offset?: number; limit?: number }
 ) {
-  const target = await resolveWorkspacePath(config.workspace.root, input.path);
-  if (config.policy.denySecretsRead) {
-    assertNotSecretLike(config.workspace.root, target);
-  }
+  const target = await resolveWorkspacePath(config.workspace.root, input.path, {
+    denySecretsRead: config.policy.denySecretsRead,
+    entryType: "file"
+  });
   const offset = input.offset ?? 0;
   if (offset < 0) {
     throw new Error("offset must be non-negative");
   }
-  const handle = await fs.open(target, constants.O_RDONLY | constants.O_NOFOLLOW);
+  const handle = await openRegularFile(target);
   try {
     const stat = await handle.stat();
     if (!stat.isFile()) {

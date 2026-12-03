@@ -4,6 +4,7 @@ import path from "node:path";
 import { constants } from "node:fs";
 import type { RuntimeConfig } from "../config/config.js";
 import { isSecretLikeRelativePath } from "../policy/pathPolicy.js";
+import { openRegularFile } from "../utils/safeFile.js";
 
 const SNAPSHOT_BASE_NAME = "mcp-repobridge-sandboxes";
 const COPY_BUFFER_BYTES = 64 * 1024;
@@ -46,7 +47,10 @@ export async function prepareWorkspaceSnapshot(config: RuntimeConfig): Promise<P
     // writable by the configured non-root container user even when its UID does
     // not match the host runtime UID (for example on Docker Desktop).
     await makeWritableDirectory(workspacePath);
-    await copyDirectory(config, workspaceRoot, workspacePath, "", workspaceRoot, summary);
+    await copyDirectory(config, workspaceRoot, workspacePath, "", workspaceRoot, summary, {
+      entries: config.sandbox.maxSnapshotFiles,
+      bytes: config.sandbox.maxSnapshotBytes
+    });
     return { root: snapshotRoot, workspacePath, summary };
   } catch (error) {
     await fs.rm(snapshotRoot, { recursive: true, force: true }).catch(() => undefined);
@@ -67,7 +71,7 @@ export async function removeWorkspaceSnapshot(snapshotWorkspacePath: string): Pr
   if (
     path.basename(realWorkspacePath) !== "workspace" ||
     path.dirname(snapshotRoot) !== snapshotBase ||
-    !isSubpath(snapshotBase, snapshotRoot)
+    !SNAPSHOT_NAME_PATTERN.test(path.basename(snapshotRoot))
   ) {
     throw new Error("Refusing to remove an unmanaged sandbox snapshot path");
   }
@@ -79,7 +83,8 @@ export async function isManagedWorkspaceSnapshot(snapshotWorkspacePath: string):
     const snapshotBase = await ensureSnapshotBase();
     const realWorkspacePath = await fs.realpath(snapshotWorkspacePath);
     const snapshotRoot = path.dirname(realWorkspacePath);
-    return path.basename(realWorkspacePath) === "workspace" && path.dirname(snapshotRoot) === snapshotBase;
+    return path.basename(realWorkspacePath) === "workspace" && path.dirname(snapshotRoot) === snapshotBase &&
+      SNAPSHOT_NAME_PATTERN.test(path.basename(snapshotRoot));
   } catch {
     return false;
   }
@@ -113,10 +118,18 @@ export async function resolveWorkspaceSnapshotPath(reportedSource: string): Prom
 }
 
 async function ensureSnapshotBase(): Promise<string> {
-  const candidate = path.join(os.tmpdir(), SNAPSHOT_BASE_NAME);
-  await fs.mkdir(candidate, { recursive: true, mode: 0o700 });
+  const candidate = path.join(await fs.realpath(os.tmpdir()), SNAPSHOT_BASE_NAME);
+  try {
+    await fs.mkdir(candidate, { mode: 0o700 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+  }
+  const stat = await fs.lstat(candidate);
+  if (!stat.isDirectory() || (process.getuid !== undefined && stat.uid !== process.getuid())) {
+    throw new Error("The sandbox snapshot base must be a directory owned by the bridge user");
+  }
   await fs.chmod(candidate, 0o700);
-  return fs.realpath(candidate);
+  return candidate;
 }
 
 async function copyDirectory(
@@ -125,22 +138,22 @@ async function copyDirectory(
   destinationDirectory: string,
   relativeDirectory: string,
   workspaceRoot: string,
-  summary: WorkspaceSnapshotSummary
+  summary: WorkspaceSnapshotSummary,
+  budget: { entries: number; bytes: number }
 ): Promise<void> {
   const realDirectory = await fs.realpath(sourceDirectory);
-  if (!isSubpath(workspaceRoot, realDirectory)) {
-    throw new Error(`Workspace directory escapes root while creating snapshot: ${relativeDirectory || "."}`);
+  if (realDirectory !== sourceDirectory || !isSubpath(workspaceRoot, realDirectory)) {
+    throw new Error(`Workspace directory changed while creating snapshot: ${relativeDirectory || "."}`);
   }
 
-  const entries = await fs.readdir(sourceDirectory, { withFileTypes: true });
-  for (const entry of entries) {
-    const relativePath = path.join(relativeDirectory, entry.name);
-    if (config.policy.denySecretsRead && isSecretLikeRelativePath(relativePath)) {
-      summary.sensitiveEntriesSkipped += 1;
-      continue;
+  const entries = await fs.opendir(realDirectory);
+  for await (const entry of entries) {
+    if (budget.entries === 0) {
+      throw new Error(`Sandbox snapshot exceeds sandbox.maxSnapshotFiles (${config.sandbox.maxSnapshotFiles} entries)`);
     }
-
-    const sourcePath = path.join(sourceDirectory, entry.name);
+    budget.entries -= 1;
+    const relativePath = path.join(relativeDirectory, entry.name);
+    const sourcePath = path.join(realDirectory, entry.name);
     const destinationPath = path.join(destinationDirectory, entry.name);
     let stat;
     try {
@@ -149,23 +162,31 @@ async function copyDirectory(
       if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
       throw error;
     }
+    if (config.policy.denySecretsRead && isSecretLikeRelativePath(relativePath, stat.isDirectory() ? "directory" : "file")) {
+      summary.sensitiveEntriesSkipped += 1;
+      continue;
+    }
 
     if (stat.isDirectory()) {
       await makeWritableDirectory(destinationPath);
       summary.directoriesCopied += 1;
-      await copyDirectory(config, sourcePath, destinationPath, relativePath, workspaceRoot, summary);
+      await copyDirectory(config, sourcePath, destinationPath, relativePath, workspaceRoot, summary, budget);
       continue;
     }
     if (stat.isFile()) {
-      const bytesCopied = await copyRegularFile(sourcePath, destinationPath, stat.mode);
+      const bytesCopied = await copyRegularFile(workspaceRoot, sourcePath, destinationPath, budget.bytes, config.sandbox.maxSnapshotBytes);
       summary.filesCopied += 1;
       summary.bytesCopied += bytesCopied;
+      budget.bytes -= bytesCopied;
       continue;
     }
     if (stat.isSymbolicLink()) {
       const target = await fs.readlink(sourcePath);
+      const bytes = Buffer.byteLength(target);
+      if (bytes > budget.bytes) throw snapshotByteLimitError(config.sandbox.maxSnapshotBytes);
       await fs.symlink(target, destinationPath);
       summary.symlinksCopied += 1;
+      budget.bytes -= bytes;
       continue;
     }
     summary.specialEntriesSkipped += 1;
@@ -180,22 +201,33 @@ async function makeWritableDirectory(directoryPath: string): Promise<void> {
   await fs.chmod(directoryPath, 0o777);
 }
 
-async function copyRegularFile(sourcePath: string, destinationPath: string, sourceMode: number): Promise<number> {
-  const source = await fs.open(sourcePath, constants.O_RDONLY | constants.O_NOFOLLOW);
+async function copyRegularFile(
+  workspaceRoot: string,
+  sourcePath: string,
+  destinationPath: string,
+  remaining: number,
+  maxBytes: number
+): Promise<number> {
+  const source = process.platform === "linux" || process.platform === "darwin"
+    ? await openRegularFile(sourcePath, { root: workspaceRoot })
+    : await fs.open(sourcePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   let destination: Awaited<ReturnType<typeof fs.open>> | undefined;
   try {
     const stat = await source.stat();
     if (!stat.isFile()) throw new Error(`Snapshot source changed while copying: ${sourcePath}`);
+    if (stat.size > remaining) throw snapshotByteLimitError(maxBytes);
+    const mode = (stat.mode & 0o111) | 0o666;
     destination = await fs.open(
       destinationPath,
       constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL,
-      (sourceMode & 0o111) | 0o666
+      mode
     );
     const buffer = Buffer.allocUnsafe(COPY_BUFFER_BYTES);
     let position = 0;
     while (true) {
-      const { bytesRead } = await source.read(buffer, 0, buffer.length, position);
+      const { bytesRead } = await source.read(buffer, 0, Math.min(buffer.length, remaining - position + 1), position);
       if (bytesRead === 0) break;
+      if (bytesRead > remaining - position) throw snapshotByteLimitError(maxBytes);
       let written = 0;
       while (written < bytesRead) {
         const result = await destination.write(buffer, written, bytesRead - written, position + written);
@@ -203,7 +235,7 @@ async function copyRegularFile(sourcePath: string, destinationPath: string, sour
       }
       position += bytesRead;
     }
-    await destination.chmod((sourceMode & 0o111) | 0o666);
+    await destination.chmod(mode);
     await destination.utimes(stat.atime, stat.mtime);
     return position;
   } finally {
@@ -212,7 +244,11 @@ async function copyRegularFile(sourcePath: string, destinationPath: string, sour
   }
 }
 
+function snapshotByteLimitError(maxBytes: number): Error {
+  return new Error(`Sandbox snapshot exceeds sandbox.maxSnapshotBytes (${maxBytes} bytes)`);
+}
+
 function isSubpath(root: string, candidate: string): boolean {
   const relative = path.relative(root, candidate);
-  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+  return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
 }

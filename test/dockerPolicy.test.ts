@@ -2,9 +2,12 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { buildDockerRunArgs } from "../src/sandbox/dockerArgs.js";
+import { buildDockerRunArgs, defaultSandboxContainerName, workspaceIdentityHash } from "../src/sandbox/dockerArgs.js";
 import { execContainerTool, resolveContainerWorkdir } from "../src/tools/execContainer.js";
+import { sandboxStartTool } from "../src/tools/sandboxStart.js";
+import { sandboxStopTool } from "../src/tools/sandboxStop.js";
 import { safeToolCall, type ToolEnvelope } from "../src/server/toolEnvelope.js";
+import { projectServiceStatePath } from "../src/utils/serviceState.js";
 import { testConfig } from "./helpers.js";
 
 describe("docker sandbox policy", () => {
@@ -17,6 +20,10 @@ describe("docker sandbox policy", () => {
     expect(args).toContain("--name");
     expect(args).toContain(config.sandbox.containerName);
     expect(args).toContain("mcp-repobridge.managed=true");
+    expect(args).toContain(`mcp-repobridge.workspace=${workspaceIdentityHash(config.workspace.root)}`);
+    expect(defaultSandboxContainerName("/workspace-alpha")).not.toBe(
+      defaultSandboxContainerName("/workspace-beta")
+    );
     expect(args).toContain("--network");
     expect(args).toContain("none");
     expect(args).toContain("--cap-drop=ALL");
@@ -52,7 +59,7 @@ describe("docker sandbox policy", () => {
 
     await expect(execContainerTool(config, { command: "curl https://example.com" })).rejects.toThrow(/rejected/);
 
-    const auditText = await fs.readFile(path.join(root, ".secure-mcp", "audit.log"), "utf8");
+    const auditText = await fs.readFile(projectServiceStatePath(root, "audit.log"), "utf8");
     const record = JSON.parse(auditText.trim()) as { tool: string; action: string; summary: { commandPreview: string } };
     expect(record.tool).toBe("exec_container");
     expect(record.action).toBe("deny");
@@ -83,6 +90,14 @@ describe("docker sandbox policy", () => {
         retryable: false
       });
     });
+  });
+
+  it("blocks sandbox_start and sandbox_stop when policy.allowExec is false", async () => {
+    const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "secure-mcp-strict-ro-")));
+    const config = testConfig(root, { policy: { allowExec: false } });
+
+    await expect(sandboxStartTool(config)).rejects.toThrow(/disabled by policy/i);
+    await expect(sandboxStopTool(config)).rejects.toThrow(/disabled by policy/i);
   });
 });
 

@@ -26,6 +26,14 @@ async function main(): Promise<void> {
   if (!pairingSecret) {
     throw new Error(`Missing pairing secret environment variable: ${config.relay.pairingSecretEnv}`);
   }
+  const requiresLocalRelaySecret =
+    config.server.authMode === "relay-jwt" || config.relay.authMode === "oauth";
+  const localRelaySecret = process.env[config.relay.localAuthHeaderEnv]?.trim() || undefined;
+  if (requiresLocalRelaySecret && !localRelaySecret) {
+    throw new Error(
+      `Missing local relay auth secret environment variable: ${config.relay.localAuthHeaderEnv}`
+    );
+  }
   const localMcpUrl = config.relay.localMcpUrl ?? `http://${config.server.host}:${config.server.port}/mcp`;
 
   const controller = new AbortController();
@@ -48,6 +56,7 @@ async function main(): Promise<void> {
     relayBaseUrl: config.relay.relayBaseUrl,
     pairingSecret,
     localMcpUrl,
+    ...(localRelaySecret ? { localRelaySecret } : {}),
     reconnectMinDelayMs: config.relay.reconnectMinDelayMs,
     reconnectMaxDelayMs: config.relay.reconnectMaxDelayMs,
     headTimeoutMs: config.relay.headTimeoutMs,

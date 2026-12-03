@@ -19,7 +19,7 @@ export async function sandboxStatusTool(config: RuntimeConfig) {
     });
     return {
       ...publicState,
-      ready: state.running && state.managed,
+      ready: state.running && state.policyMatches,
       workspaceMode: "filtered-ephemeral-copy",
       error: state.error?.slice(0, 2000)
     };
@@ -38,6 +38,7 @@ export async function sandboxStatusTool(config: RuntimeConfig) {
       running: false,
       exists: false,
       managed: false,
+      policyMatches: false,
       ready: false,
       workspaceMode: "filtered-ephemeral-copy",
       error: error instanceof Error ? error.message : String(error)

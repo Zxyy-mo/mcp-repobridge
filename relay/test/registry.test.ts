@@ -1,4 +1,4 @@
-import { env } from "cloudflare:test";
+import { env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 
 // Direct RPC-level tests against ConnectorRegistry, bypassing worker.ts's
@@ -20,7 +20,7 @@ describe("ConnectorRegistry: connector index", () => {
     const registry = freshRegistry();
     await registry.recordProvisioned("conn-a", "Alpha", "2024-01-01T00:00:00.000Z");
     const list = await registry.list();
-    expect(list).toEqual([{ connectorId: "conn-a", label: "Alpha", createdAt: "2024-01-01T00:00:00.000Z", rotatedAt: null }]);
+    expect(list).toEqual([{ connectorId: "conn-a", label: "Alpha", createdAt: "2024-01-01T00:00:00.000Z", rotatedAt: null, authMode: "bearer" }]);
   });
 
   it("updates rotatedAt without touching createdAt or label", async () => {
@@ -31,6 +31,7 @@ describe("ConnectorRegistry: connector index", () => {
     expect(entry).toEqual({
       connectorId: "conn-a",
       label: "Alpha",
+      authMode: "bearer",
       createdAt: "2024-01-01T00:00:00.000Z",
       rotatedAt: "2024-02-01T00:00:00.000Z"
     });
@@ -116,6 +117,17 @@ describe("ConnectorRegistry: login lockout", () => {
     expect((await registry.checkLoginLock()).locked).toBe(false);
   });
 
+  it("starts a new failure count after the lock expires", async () => {
+    const registry = freshRegistry();
+    await runInDurableObject(registry, (_instance, state) => {
+      state.storage.sql.exec("INSERT INTO login_state (id, failure_count, locked_until) VALUES (1, 5, ?)", Date.now() - 1);
+    });
+    for (let i = 0; i < 4; i += 1) {
+      expect((await registry.recordLoginFailure()).locked).toBe(false);
+    }
+    expect((await registry.recordLoginFailure()).locked).toBe(true);
+  });
+
   it("continued failures while already locked keep extending the lockout", async () => {
     const registry = freshRegistry();
     for (let i = 0; i < 5; i += 1) await registry.recordLoginFailure();
@@ -127,5 +139,37 @@ describe("ConnectorRegistry: login lockout", () => {
     // millisecond in a fast test run); this just confirms the extension
     // path executes without error and still reports locked.
     expect(first.locked).toBe(true);
+  });
+});
+
+describe("ConnectorRegistry: rate limits", () => {
+  it("serializes concurrent requests, isolates buckets, and expires stale counters", async () => {
+    const registry = freshRegistry();
+    // Seed a counter close to the limit so the concurrent calls cross it.
+    await runInDurableObject(registry, (_instance, state) => {
+      state.storage.sql.exec(
+        "INSERT INTO request_rate_limits (bucket, request_count, expires_at) VALUES ('oauth-consent:ip:first', 19, ?)",
+        Date.now() + 60_000
+      );
+    });
+    const retries = await Promise.all(Array.from({ length: 3 }, () =>
+      registry.consumeRateLimit("oauth-consent", "first", "connector-a")
+    ));
+    expect(retries.filter((retry) => retry === 0)).toHaveLength(1);
+    expect(await registry.consumeRateLimit("oauth-consent", "first", "connector-b")).toBeGreaterThan(0);
+    expect(await registry.consumeRateLimit("oauth-consent", "second", "connector-a")).toBe(0);
+    await runInDurableObject(registry, (_instance, state) => {
+      state.storage.sql.exec("UPDATE request_rate_limits SET expires_at = 1 WHERE bucket = 'oauth-consent:ip:first'");
+      state.storage.sql.exec(
+        "UPDATE request_rate_limits SET request_count = 60 WHERE bucket = 'oauth-consent:connector:connector-a'"
+      );
+    });
+    expect(await registry.consumeRateLimit("oauth-consent", "first", "connector-a")).toBeGreaterThan(0);
+    expect(await registry.consumeRateLimit("oauth-consent", "first", "connector-b")).toBe(0);
+    await runInDurableObject(registry, (_instance, state) => {
+      state.storage.sql.exec("UPDATE request_rate_limits SET request_count = 300 WHERE bucket = 'oauth-consent:global'");
+    });
+    expect(await registry.consumeRateLimit("oauth-consent", "third", "connector-b")).toBeGreaterThan(0);
+    expect(await registry.consumeRateLimit("oauth-register", "third", "connector-b")).toBe(0);
   });
 });

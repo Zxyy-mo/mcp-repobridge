@@ -10,12 +10,16 @@
 // Routes:
 //   GET    /healthz                               liveness check, no auth
 //   *      /mcp/:connectorId                       ChatGPT-facing MCP endpoint, no Worker-level auth
-//                                                   (the MCP bearer token is checked by the local runtime downstream, unchanged)
+//                                                   (per-connector OAuth is checked inside the DO)
+//   GET    /.well-known/jwks.json                 relay public signing keys
+//   *      /.well-known/* and /oauth/c/:id/*      connector OAuth discovery and endpoints
 //   GET    /relay/:connectorId/attach              runner WebSocket upgrade, pairing secret checked inside the DO
 //   POST   /admin/session                          console login (rate-limited, no auth required to attempt)
 //   DELETE /admin/session                          console logout (idempotent, no auth required)
 //   GET    /admin/connectors                       list all connectors with live status (admin auth)
 //   POST   /admin/connectors/:connectorId          provision (admin auth)
+//   PATCH  /admin/connectors/:connectorId          update label or authentication mode (admin auth)
+//   *      /admin/connectors/:connectorId/oauth*   manage OAuth clients and grants (admin auth)
 //   GET    /admin/connectors/:connectorId          status (admin auth)
 //   DELETE /admin/connectors/:connectorId          revoke (admin auth)
 //   POST   /admin/connectors/:connectorId/rotate   rotate secret (admin auth)
@@ -30,8 +34,10 @@
 // request would not even carry the cookie. See docs/13-worker-relay.md.
 
 import { RelayConnector, type Env } from "./connector.js";
-import { ConnectorRegistry } from "./registry.js";
-import { generatePairingSecret as generateSessionToken, sha256Hex } from "./security.js";
+import { ConnectorRegistry, type RelayRateLimit } from "./registry.js";
+import { oauthErrorResponse, oauthLimitResponse } from "./connectorOAuth.js";
+import { matchOAuthAdminRoute, matchOAuthRoute, readBoundedText, type ConnectorAuthMode } from "./oauth.js";
+import { adminPassword, generatePairingSecret as generateSessionToken, secretsMatch, sha256Hex } from "./security.js";
 
 export { RelayConnector, ConnectorRegistry };
 export type { Env };
@@ -40,6 +46,7 @@ const CONNECTOR_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const SESSION_COOKIE_NAME = "relay_session";
 const SESSION_COOKIE_PATH = "/admin";
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const RESERVED_PATH = /^\/(?:\.well-known|oauth|mcp|relay|admin|healthz)(?:\/|$)/;
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
@@ -47,6 +54,24 @@ export default {
 
     if (url.pathname === "/healthz") {
       return new Response("ok", { status: 200 });
+    }
+
+    if (url.pathname === "/.well-known/jwks.json" && (request.method === "GET" || request.method === "OPTIONS")) {
+      return handleJwks(request, env);
+    }
+
+    const oauthRoute = matchOAuthRoute(url.pathname, request.method);
+    if (oauthRoute) {
+      const { connectorId, endpoint } = oauthRoute;
+      if (!CONNECTOR_ID_PATTERN.test(connectorId)) return jsonResponse(400, { error: "Invalid connector id." });
+      if (endpoint === "register" || endpoint === "authorize") {
+        const lane = endpoint === "register" ? "oauth-register" : request.method === "POST" ? "oauth-consent" : "oauth-authorize";
+        const retryAfter = await rateLimit(request, env, lane, connectorId);
+        if (retryAfter) return oauthLimitResponse("Too many OAuth requests. Try again later.", retryAfter, endpoint === "authorize");
+      }
+      // Consent redirects belong to the browser. A DO subrequest must not follow them.
+      const innerRequest = endpoint === "authorize" ? new Request(request, { redirect: "manual" }) : request;
+      return dispatchToConnector(env, connectorId, innerRequest);
     }
 
     const mcpMatch = url.pathname.match(/^\/mcp\/([^/]+)$/);
@@ -63,14 +88,28 @@ export default {
     }
 
     if (url.pathname === "/admin/session") {
+      const reqOrigin = request.headers.get("Origin");
+      if (reqOrigin && reqOrigin !== url.origin) {
+        return jsonResponse(403, { error: "Cross-origin admin session request rejected." });
+      }
       if (request.method === "POST") return handleLogin(request, env);
       if (request.method === "DELETE") return handleLogout(request, env);
       return jsonResponse(405, { error: "Method not allowed." });
     }
 
     if (url.pathname.startsWith("/admin/")) {
-      if (!(await isAuthorizedAdminRequest(request, env))) {
+      const authKind = await authorizeAdminRequest(request, env);
+      if (authKind instanceof Response) return authKind;
+      if (!authKind) {
         return jsonResponse(401, { error: "Missing or invalid admin credentials." });
+      }
+      const isMutation = request.method !== "GET" && request.method !== "HEAD";
+      if (authKind === "cookie" && isMutation) {
+        const reqOrigin = request.headers.get("Origin");
+        const consoleHeader = request.headers.get("X-Relay-Console");
+        if (reqOrigin !== url.origin || consoleHeader !== "1") {
+          return jsonResponse(403, { error: "Forbidden cross-origin or missing console CSRF header." });
+        }
       }
 
       if (url.pathname === "/admin/connectors" && request.method === "GET") {
@@ -83,12 +122,17 @@ export default {
       }
 
       const connectorMatch = url.pathname.match(/^\/admin\/connectors\/([^/]+)$/);
-      if (connectorMatch && ["GET", "POST", "DELETE"].includes(request.method)) {
+      if (connectorMatch && ["GET", "POST", "PATCH", "DELETE"].includes(request.method)) {
         return dispatchToConnector(env, connectorMatch[1], request);
       }
 
+      const oauthAdmin = matchOAuthAdminRoute(url.pathname, request.method);
+      if (oauthAdmin) return dispatchToConnector(env, oauthAdmin.connectorId, request);
+
       return jsonResponse(404, { error: "Not found." });
     }
+
+    if (RESERVED_PATH.test(url.pathname)) return jsonResponse(404, { error: "Not found." });
 
     if (env.ASSETS) {
       return env.ASSETS.fetch(request);
@@ -112,6 +156,18 @@ function getRegistryStub(env: Env) {
   return env.REGISTRY.get(env.REGISTRY.idFromName("registry"));
 }
 
+async function handleJwks(request: Request, env: Env): Promise<Response> {
+  const headers = { "Access-Control-Allow-Origin": "*", "Cache-Control": "public, max-age=300" };
+  if (request.method === "OPTIONS") {
+    return new Response(null, { status: 204, headers: { ...headers, "Access-Control-Allow-Methods": "GET, OPTIONS" } });
+  }
+  try {
+    return Response.json({ keys: await getRegistryStub(env).getPublicJwks() }, { headers });
+  } catch (error) {
+    return oauthErrorResponse(error);
+  }
+}
+
 async function handleListConnectors(env: Env): Promise<Response> {
   const registry = getRegistryStub(env);
   const indexEntries = await registry.list();
@@ -124,6 +180,14 @@ async function handleListConnectors(env: Env): Promise<Response> {
         const statusResponse = await stub.fetch(`https://internal/admin/connectors/${encodeURIComponent(entry.connectorId)}`);
         const status = (await statusResponse.json()) as {
           provisioned: boolean;
+          label: string | null;
+          createdAt: string;
+          rotatedAt: string | null;
+          authMode: ConnectorAuthMode;
+          authGeneration: string | null;
+          oauthGrantCount: number;
+          hasStaticOAuthClient: boolean;
+          staticOAuthClientId: string | null;
           lastAttachAt: string | null;
           runnerAttached: boolean;
           runner: { name: string; version: string } | null;
@@ -139,9 +203,14 @@ async function handleListConnectors(env: Env): Promise<Response> {
         }
         return {
           connectorId: entry.connectorId,
-          label: entry.label,
-          createdAt: entry.createdAt,
-          rotatedAt: entry.rotatedAt,
+          label: status.label,
+          createdAt: status.createdAt,
+          rotatedAt: status.rotatedAt,
+          authMode: status.authMode,
+          authGeneration: status.authGeneration,
+          oauthGrantCount: status.oauthGrantCount,
+          hasStaticOAuthClient: status.hasStaticOAuthClient,
+          staticOAuthClientId: status.staticOAuthClientId,
           lastAttachAt: status.lastAttachAt,
           runnerAttached: status.runnerAttached,
           runner: status.runner
@@ -152,6 +221,11 @@ async function handleListConnectors(env: Env): Promise<Response> {
           label: entry.label,
           createdAt: entry.createdAt,
           rotatedAt: entry.rotatedAt,
+          authMode: entry.authMode,
+          authGeneration: null,
+          oauthGrantCount: 0,
+          hasStaticOAuthClient: false,
+          staticOAuthClientId: null,
           lastAttachAt: null,
           runnerAttached: false,
           runner: null
@@ -168,16 +242,19 @@ async function handleListConnectors(env: Env): Promise<Response> {
 }
 
 async function handleLogin(request: Request, env: Env): Promise<Response> {
-  if (!env.RELAY_ADMIN_TOKEN) {
-    return jsonResponse(500, { error: "Worker is missing its RELAY_ADMIN_TOKEN secret." });
+  const expectedPassword = adminPassword(env);
+  if (!expectedPassword) {
+    return jsonResponse(500, { error: "Worker is missing a relay admin password." });
   }
+  const retryAfter = await rateLimit(request, env, "console-login");
+  if (retryAfter) return adminLimitResponse("Too many login attempts.", retryAfter);
   const registry = getRegistryStub(env);
   const lock = await registry.checkLoginLock();
   if (lock.locked) return lockedResponse(lock.retryAfterMs);
 
   const body = await readJsonBody(request);
   const password = typeof body?.password === "string" ? body.password : "";
-  if (!timingSafeStringEquals(password, env.RELAY_ADMIN_TOKEN)) {
+  if (!await secretsMatch(password, expectedPassword)) {
     const failure = await registry.recordLoginFailure();
     if (failure.locked) return lockedResponse(failure.retryAfterMs);
     return jsonResponse(401, { error: "Invalid password." });
@@ -197,6 +274,8 @@ async function handleLogin(request: Request, env: Env): Promise<Response> {
 async function handleLogout(request: Request, env: Env): Promise<Response> {
   const token = parseCookies(request.headers.get("Cookie"))[SESSION_COOKIE_NAME];
   if (token) {
+    const retryAfter = await rateLimit(request, env, "console-session");
+    if (retryAfter) return adminLimitResponse("Too many admin session requests.", retryAfter);
     await getRegistryStub(env)
       .deleteSession(await sha256Hex(token))
       .catch(() => undefined);
@@ -209,21 +288,38 @@ async function handleLogout(request: Request, env: Env): Promise<Response> {
 
 function lockedResponse(retryAfterMs: number): Response {
   const retryAfterSeconds = Math.max(1, Math.ceil(retryAfterMs / 1000));
-  const response = jsonResponse(429, { error: `Too many failed attempts. Try again in ${retryAfterSeconds}s.` });
+  return adminLimitResponse("Too many failed attempts.", retryAfterSeconds);
+}
+
+function adminLimitResponse(message: string, retryAfterSeconds: number): Response {
+  const response = jsonResponse(429, { error: `${message} Try again in ${retryAfterSeconds}s.` });
   response.headers.set("Retry-After", String(retryAfterSeconds));
   return response;
 }
 
-async function isAuthorizedAdminRequest(request: Request, env: Env): Promise<boolean> {
+async function rateLimit(request: Request, env: Env, lane: RelayRateLimit, connectorId?: string): Promise<number> {
+  // Cloudflare supplies this header. Ignore forwarded address lists, which can
+  // include caller-controlled values. Local requests without an IP share a bucket.
+  const ip = request.headers.get("CF-Connecting-IP") ?? "";
+  return getRegistryStub(env).consumeRateLimit(lane, await sha256Hex(ip), connectorId);
+}
+
+async function authorizeAdminRequest(request: Request, env: Env): Promise<"bearer" | "cookie" | Response | null> {
   const authorization = request.headers.get("Authorization");
   const bearerToken = authorization?.startsWith("Bearer ") ? authorization.slice(7) : null;
-  if (bearerToken && env.RELAY_ADMIN_TOKEN && timingSafeStringEquals(bearerToken, env.RELAY_ADMIN_TOKEN)) {
-    return true;
+  let bearerRetryAfter = 0;
+  if (bearerToken && env.RELAY_ADMIN_TOKEN) {
+    bearerRetryAfter = await rateLimit(request, env, "admin-bearer");
+    if (!bearerRetryAfter && await secretsMatch(bearerToken, env.RELAY_ADMIN_TOKEN)) return "bearer";
   }
 
   const sessionToken = parseCookies(request.headers.get("Cookie"))[SESSION_COOKIE_NAME];
-  if (!sessionToken) return false;
-  return getRegistryStub(env).validateSession(await sha256Hex(sessionToken));
+  if (sessionToken) {
+    const retryAfter = await rateLimit(request, env, "console-session");
+    if (retryAfter) return adminLimitResponse("Too many admin session requests.", retryAfter);
+    if (await getRegistryStub(env).validateSession(await sha256Hex(sessionToken))) return "cookie";
+  }
+  return bearerRetryAfter ? adminLimitResponse("Too many admin Bearer requests.", bearerRetryAfter) : null;
 }
 
 function parseCookies(header: string | null): Record<string, string> {
@@ -268,16 +364,9 @@ function buildClearCookie(isHttps: boolean): string {
   return parts.join("; ");
 }
 
-function timingSafeStringEquals(a: string, b: string): boolean {
-  if (a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i += 1) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
-  return diff === 0;
-}
-
 async function readJsonBody(request: Request): Promise<Record<string, unknown> | null> {
   try {
-    const text = await request.text();
+    const text = await readBoundedText(request);
     if (!text) return null;
     const parsed: unknown = JSON.parse(text);
     return typeof parsed === "object" && parsed !== null ? (parsed as Record<string, unknown>) : null;

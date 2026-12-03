@@ -32,7 +32,7 @@ export async function workspaceBootstrapTool(config: RuntimeConfig) {
       inspectHandoff(config),
       inspectExtensions(config)
     ]);
-    const sandboxReady = sandbox.running && sandbox.managed;
+    const sandboxReady = sandbox.running && sandbox.policyMatches;
     const { workspaceSource: _workspaceSource, ...publicSandbox } = sandbox;
     return {
       ready: sandboxReady || !config.policy.allowExec,
@@ -89,7 +89,7 @@ async function inspectExtensions(config: RuntimeConfig) {
 
 async function inspectProject(config: RuntimeConfig) {
   const entries = (await fs.readdir(config.workspace.root, { withFileTypes: true }))
-    .filter((entry) => !config.policy.denySecretsRead || !isSecretLikeRelativePath(entry.name))
+    .filter((entry) => !config.policy.denySecretsRead || !isSecretLikeRelativePath(entry.name, entry.isDirectory() ? "directory" : "file"))
     .sort((left, right) => left.name.localeCompare(right.name));
   const names = new Set(entries.map((entry) => entry.name));
   const manifests = PROJECT_MARKERS.filter((marker) => names.has(marker.file)).map((marker) => marker.file);

@@ -139,7 +139,7 @@ describe("streamable HTTP MCP server", () => {
     expect(listResponse.status).toBe(404);
   });
 
-  it("lists only the secure v1 tool surface over HTTP", async () => {
+  it("omits audit tail from the HTTP tool list when audit is disabled", async () => {
     running = await startServer();
 
     const initResponse = await fetch(running.url, {
@@ -174,8 +174,69 @@ describe("streamable HTTP MCP server", () => {
     const listBody = await readMcpResponse(listResponse) as { result: { tools: Array<{ name: string }> } };
     const toolNames = listBody.result.tools.map((tool) => tool.name).sort();
 
-    expect(toolNames).toEqual([...REGISTERED_TOOL_NAMES].sort());
+    expect(toolNames).toEqual(REGISTERED_TOOL_NAMES.filter((name) => name !== "audit_log_tail").sort());
     expect(toolNames.some((name) => /shell|host_exec|write|edit|docker/.test(name))).toBe(false);
+  });
+
+  it("supports stateless POST requests in auto sessionMode and returns text payload for read_file", async () => {
+    running = await startServer({
+      server: {
+        sessionMode: "auto",
+        toolResultMode: "text-and-structured",
+        allowedOrigins: ["https://gemini.google.com"]
+      }
+    });
+    const rootDir = tempRoots[tempRoots.length - 1];
+    await fs.writeFile(path.join(rootDir, "hello.txt"), "hello from repo bridge", "utf8");
+
+    const callResponse = await fetch(running.url, {
+      method: "POST",
+      headers: {
+        ...jsonHeaders(),
+        authorization: "Bearer test-token",
+        origin: "https://gemini.google.com"
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 7,
+        method: "tools/call",
+        params: {
+          name: "read_file",
+          arguments: { path: "hello.txt" }
+        }
+      })
+    });
+
+    expect(callResponse.status).toBe(200);
+    const body = await readMcpResponse(callResponse) as {
+      result: {
+        content: Array<{ type: string; text: string }>;
+        structuredContent: { data: { content: string } };
+      };
+    };
+    expect(body.result.content[0].text).toContain("hello from repo bridge");
+    expect(body.result.structuredContent.data.content).toBe("hello from repo bridge");
+  });
+
+  it("enforces strict session requirement in stateful sessionMode and rejects GET in stateless mode", async () => {
+    running = await startServer({ server: { sessionMode: "stateful" } });
+    const noSessionResp = await fetch(running.url, {
+      method: "POST",
+      headers: {
+        ...jsonHeaders(),
+        authorization: "Bearer test-token"
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list", params: {} })
+    });
+    expect(noSessionResp.status).toBe(400);
+
+    await running.close();
+    running = await startServer({ server: { sessionMode: "stateless" } });
+    const getResp = await fetch(running.url, {
+      method: "GET",
+      headers: { authorization: "Bearer test-token" }
+    });
+    expect(getResp.status).toBe(405);
   });
 });
 

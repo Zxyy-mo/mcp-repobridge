@@ -14,6 +14,7 @@ export async function readFilesTool(
 ) {
   return auditToolCall(config, "read_files", {
     itemCount: input.items.length,
+    paths: input.items.slice(0, 20).map((item) => item.path),
     maxTotalBytes: input.maxTotalBytes
   }, async () => {
     if (input.items.length === 0) throw new Error("read_files items cannot be empty");
@@ -76,7 +77,16 @@ export async function readFilesTool(
         }
         : undefined
     };
-  }, (result) => ({ stdoutBytes: result.totalBytes }));
+  }, (result) => ({
+    stdoutBytes: result.totalBytes,
+    resultSummary: {
+      succeededCount: result.results.filter((entry) => entry.ok === true).length,
+      failedCount: result.results.filter((entry) => entry.ok !== true).length,
+      totalBytes: result.totalBytes,
+      budgetBytes: result.budgetBytes,
+      truncated: result.truncated
+    }
+  }));
 }
 
 function errorCode(error: unknown): string {

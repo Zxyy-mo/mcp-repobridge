@@ -10,6 +10,7 @@
 
 import { setTimeout as delay } from "node:timers/promises";
 import { WebSocket, type RawData } from "ws";
+import { createProxyWebSocketAgent } from "../net/envProxy.js";
 import {
   KEEPALIVE_PING,
   KEEPALIVE_PONG,
@@ -25,12 +26,14 @@ import {
 
 export const RUNNER_NAME = "mcp-repobridge-relay-runner";
 export const RUNNER_VERSION = "0.1.0";
+export const LOCAL_RELAY_AUTH_HEADER = "x-repobridge-local-relay-auth";
 
 export type RelayRunnerOptions = {
   connectorId: string;
   relayBaseUrl: string;
   pairingSecret: string;
   localMcpUrl: string;
+  localRelaySecret?: string;
   reconnectMinDelayMs: number;
   reconnectMaxDelayMs: number;
   headTimeoutMs: number;
@@ -86,7 +89,11 @@ export async function runRelayRunner(options: RelayRunnerOptions): Promise<void>
 
 function connectOnce(url: string, options: RelayRunnerOptions, log: (line: string) => void): Promise<void> {
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(url, { headers: { Authorization: `Bearer ${options.pairingSecret}` } });
+    const proxyAgent = createProxyWebSocketAgent(url);
+    const ws = new WebSocket(url, {
+      headers: { Authorization: `Bearer ${options.pairingSecret}` },
+      ...(proxyAgent ? { agent: proxyAgent } : {})
+    });
     const inFlight = new Map<string, AbortController>();
     let settled = false;
     let lastActivityAt = Date.now();
@@ -192,11 +199,20 @@ async function handleRequestStart(
     if (message.query) target.search = message.query;
 
     const headers = new Headers();
-    for (const [name, value] of message.headers) headers.append(name, value);
+    for (const [name, value] of message.headers) {
+      if (name.toLowerCase() === LOCAL_RELAY_AUTH_HEADER) continue;
+      headers.append(name, value);
+    }
+    if (options.localRelaySecret) {
+      headers.set(LOCAL_RELAY_AUTH_HEADER, options.localRelaySecret);
+    }
 
     const response = await fetch(target, {
       method: message.method,
       headers,
+      // Never follow redirects on the credential-bearing local hop so internal
+      // auth headers cannot leak to a redirected target.
+      redirect: "manual",
       // Cast needed: TS's lib.dom BodyInit union does not structurally
       // accept the generic Uint8Array<ArrayBufferLike> this TS/node
       // combination infers, even though a Uint8Array is a valid body at

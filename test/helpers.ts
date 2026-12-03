@@ -11,8 +11,11 @@ export function testConfig(root: string, overrides: DeepPartial<RuntimeConfig> =
       port: 8765,
       transport: "stdio",
       authTokenEnv: "SECURE_MCP_TOKEN",
-      allowedOrigins: ["https://chatgpt.com", "https://chat.openai.com"],
+      allowedOrigins: ["https://chatgpt.com", "https://chat.openai.com", "https://gemini.google.com"],
       allowedHosts: ["127.0.0.1", "localhost", "*.trycloudflare.com"],
+      sessionMode: "auto",
+      toolProfile: "full",
+      toolResultMode: "text-and-structured",
       maxSessions: 100,
       sessionTtlMs: 1800000
     },
@@ -39,6 +42,8 @@ export function testConfig(root: string, overrides: DeepPartial<RuntimeConfig> =
       tmpfs: ["/tmp:rw,nosuid,nodev,size=64m"],
       timeoutMs: 1000,
       maxOutputBytes: 4096,
+      maxSnapshotFiles: 50_000,
+      maxSnapshotBytes: 1024 ** 3,
       taskPath: ".secure-mcp/sandbox-tasks",
       commandYieldMs: 100,
       maxTaskLogBytes: 16384,
@@ -52,8 +57,7 @@ export function testConfig(root: string, overrides: DeepPartial<RuntimeConfig> =
       denySecretsRead: true
     },
     audit: {
-      enabled: true,
-      path: ".secure-mcp/audit.log"
+      enabled: true
     },
     extensions: {
       enabled: false,
@@ -72,7 +76,6 @@ export function testConfig(root: string, overrides: DeepPartial<RuntimeConfig> =
     },
     codexHandoff: {
       enabled: false,
-      queuePath: ".secure-mcp/codex-tasks",
       maxPromptBytes: 24000,
       maxResultBytes: 200000,
       maxTasksListed: 50,

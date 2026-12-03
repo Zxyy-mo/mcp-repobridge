@@ -1,5 +1,7 @@
-import type { RuntimeConfig } from "../config/config.js";
-import { timingSafeEqual, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
+import { enforceSafetyMode, type RuntimeConfig } from "../config/config.js";
+import { resolveAuditLogPath } from "../audit/auditLog.js";
+import { secretEquals } from "../utils/secretEquals.js";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -33,6 +35,8 @@ import {
   workspaceBootstrapTool,
   workspaceInfoTool
 } from "../tools/index.js";
+import { LOCAL_RELAY_AUTH_HEADER } from "../relay/runnerClient.js";
+import { createRelayJwtVerifier, type RelayJwtVerifier } from "./jwtVerifier.js";
 import { safeToolCall } from "./toolEnvelope.js";
 
 export const BASE_REGISTERED_TOOL_NAMES = [
@@ -55,6 +59,18 @@ export const BASE_REGISTERED_TOOL_NAMES = [
   "audit_log_tail"
 ] as const;
 
+export const COMPACT_BASE_TOOL_NAMES = [
+  "read_file",
+  "read_files",
+  "list_directory",
+  "grep_files",
+  "find_files",
+  "exec_container",
+  "sandbox_task_status",
+  "sandbox_task_tail",
+  "workspace_info"
+] as const;
+
 export const CODEX_HANDOFF_TOOL_NAMES = [
   "codex_task_create",
   "codex_task_list",
@@ -72,9 +88,33 @@ export const HOST_MCP_TOOL_NAMES = ["mcp_call"] as const;
 
 export const REGISTERED_TOOL_NAMES = BASE_REGISTERED_TOOL_NAMES;
 
-export function registeredToolNamesForConfig(config: RuntimeConfig): string[] {
+const COMPACT_BASE_TOOL_SET = new Set<string>(COMPACT_BASE_TOOL_NAMES);
+const EXEC_AND_SANDBOX_MUTATION_TOOLS = new Set<string>([
+  "exec_container",
+  "project_task_run",
+  "sandbox_start",
+  "sandbox_stop",
+  "sandbox_task_status",
+  "sandbox_task_tail",
+  "sandbox_task_cancel"
+]);
+
+function shouldRegisterBaseTool(config: RuntimeConfig, toolName: (typeof BASE_REGISTERED_TOOL_NAMES)[number]): boolean {
+  if (!config.policy.allowExec && EXEC_AND_SANDBOX_MUTATION_TOOLS.has(toolName)) {
+    return false;
+  }
+  if (toolName === "audit_log_tail" && !resolveAuditLogPath(config)) return false;
+  if (config.server.toolProfile === "full") {
+    return true;
+  }
+  return COMPACT_BASE_TOOL_SET.has(toolName);
+}
+
+export function registeredToolNamesForConfig(input: RuntimeConfig): string[] {
+  const config = enforceSafetyMode(input);
+  const baseTools = BASE_REGISTERED_TOOL_NAMES.filter((toolName) => shouldRegisterBaseTool(config, toolName));
   return [
-    ...BASE_REGISTERED_TOOL_NAMES,
+    ...baseTools,
     ...(config.extensions.enabled ? EXTENSION_TOOL_NAMES : []),
     ...(config.extensions.enabled && config.extensions.hostMcpEnabled ? HOST_MCP_TOOL_NAMES : []),
     ...(config.codexHandoff.enabled ? CODEX_HANDOFF_TOOL_NAMES : [])
@@ -92,6 +132,7 @@ type HttpMcpSession = {
   transport: StreamableHTTPServerTransport;
   createdAt: number;
   lastSeenAt: number;
+  ownerGrantId?: string;
 };
 
 export async function createMcpServer(config: RuntimeConfig): Promise<void | RunningHttpMcpServer> {
@@ -107,7 +148,7 @@ export function createRegisteredMcpServer(config: RuntimeConfig): McpServer {
   const server = new McpServer(
     {
       name: "mcp-repobridge",
-      version: "0.1.2"
+      version: "0.2.0"
     },
     {
       instructions: [
@@ -123,15 +164,21 @@ export function createRegisteredMcpServer(config: RuntimeConfig): McpServer {
   return server;
 }
 
-export async function startHttpMcpServer(config: RuntimeConfig): Promise<RunningHttpMcpServer> {
+export async function startHttpMcpServer(input: RuntimeConfig): Promise<RunningHttpMcpServer> {
+  const config = enforceSafetyMode(input);
   const trustedToken = process.env[config.server.authTokenEnv];
   if (!trustedToken) {
     throw new Error(`Missing bearer token environment variable: ${config.server.authTokenEnv}`);
   }
+  const relayJwtVerifier =
+    config.server.authMode === "relay-jwt" && config.server.relayJwt
+      ? createRelayJwtVerifier(config.server.relayJwt)
+      : undefined;
   const sessions = new Map<string, HttpMcpSession>();
   const httpServer = http.createServer(async (req, res) => {
     try {
-      if (req.url !== "/mcp") {
+      const requestPathname = parseRequestPathname(req.url);
+      if (requestPathname !== "/mcp") {
         sendJson(res, 404, { error: "Not found" });
         return;
       }
@@ -149,8 +196,9 @@ export async function startHttpMcpServer(config: RuntimeConfig): Promise<Running
         res.end();
         return;
       }
-      if (!validateBearerToken(req, trustedToken)) {
-        sendJson(res, 401, { error: "Unauthorized" });
+      const authOutcome = await authenticateHttpRequest(req, config, trustedToken, relayJwtVerifier);
+      if (!authOutcome.ok) {
+        sendAuthError(res, authOutcome);
         return;
       }
       await pruneExpiredSessions(sessions, config.server.sessionTtlMs);
@@ -159,12 +207,27 @@ export async function startHttpMcpServer(config: RuntimeConfig): Promise<Running
       const sessionId = req.headers["mcp-session-id"];
       const sessionIdValue = Array.isArray(sessionId) ? sessionId[0] : sessionId;
       const initializeRequest = req.method === "POST" && isInitializeRequest(parsedBody);
+      const sessionMode = config.server.sessionMode;
+
+      if (sessionMode === "stateless") {
+        if (req.method !== "POST") {
+          sendMethodNotAllowed(res, "POST, OPTIONS", "Method not allowed in stateless session mode");
+          return;
+        }
+        await handleStatelessMcpRequest(config, req, res, parsedBody);
+        return;
+      }
+
       let transport: StreamableHTTPServerTransport | undefined;
 
       if (sessionIdValue) {
         const session = sessions.get(sessionIdValue);
         if (!session) {
           sendJsonRpcError(res, 404, -32000, "Unknown MCP session");
+          return;
+        }
+        if (session.ownerGrantId !== undefined && session.ownerGrantId !== authOutcome.grantId) {
+          sendJsonRpcError(res, 403, -32000, "MCP session belongs to a different authorization grant");
           return;
         }
         session.lastSeenAt = Date.now();
@@ -181,7 +244,8 @@ export async function startHttpMcpServer(config: RuntimeConfig): Promise<Running
               sessions.set(newSessionId, {
                 transport,
                 createdAt: Date.now(),
-                lastSeenAt: Date.now()
+                lastSeenAt: Date.now(),
+                ownerGrantId: authOutcome.grantId
               });
             }
           }
@@ -191,6 +255,12 @@ export async function startHttpMcpServer(config: RuntimeConfig): Promise<Running
           if (closedSessionId) sessions.delete(closedSessionId);
         };
         await createRegisteredMcpServer(config).connect(transport);
+      } else if (sessionMode === "auto" && req.method === "POST") {
+        await handleStatelessMcpRequest(config, req, res, parsedBody);
+        return;
+      } else if (sessionMode === "auto" && req.method === "GET") {
+        sendMethodNotAllowed(res, "POST, OPTIONS", "Standalone SSE GET stream requires an active MCP session");
+        return;
       } else {
         sendJsonRpcError(res, 400, -32000, "No valid MCP session");
         return;
@@ -231,8 +301,38 @@ export async function startHttpMcpServer(config: RuntimeConfig): Promise<Running
   };
 }
 
-export function registerSecureTools(server: McpServer, config: RuntimeConfig): void {
-  server.registerTool(
+async function handleStatelessMcpRequest(
+  config: RuntimeConfig,
+  req: IncomingMessage,
+  res: ServerResponse,
+  parsedBody: unknown
+): Promise<void> {
+  const transport = new StreamableHTTPServerTransport({
+    sessionIdGenerator: undefined
+  });
+  const server = createRegisteredMcpServer(config);
+  res.once("close", () => {
+    void transport.close().catch(() => undefined);
+  });
+  await server.connect(transport);
+  await transport.handleRequest(req, res, parsedBody);
+}
+
+export function registerSecureTools(server: McpServer, input: RuntimeConfig): void {
+  const config = enforceSafetyMode(input);
+  const registeredTools = new Set(registeredToolNamesForConfig(config));
+  const toolOptions = {
+    resultMode: config.server.toolResultMode,
+    registeredTools
+  };
+  const invokeTool = (tool: string, call: () => Promise<unknown>) => safeToolCall(tool, call, toolOptions);
+  const registerBase = (name: (typeof BASE_REGISTERED_TOOL_NAMES)[number], registerFn: () => void): void => {
+    if (registeredTools.has(name)) {
+      registerFn();
+    }
+  };
+
+  registerBase("read_file", () => server.registerTool(
     "read_file",
     {
       title: "Read file",
@@ -244,10 +344,10 @@ export function registerSecureTools(server: McpServer, config: RuntimeConfig): v
       },
       annotations: { readOnlyHint: true, openWorldHint: false }
     },
-    async (input) => safeToolCall("read_file", () => readFileTool(config, input))
-  );
+    async (input) => invokeTool("read_file", () => readFileTool(config, input))
+  ));
 
-  server.registerTool(
+  registerBase("read_files", () => server.registerTool(
     "read_files",
     {
       title: "Read files",
@@ -262,10 +362,10 @@ export function registerSecureTools(server: McpServer, config: RuntimeConfig): v
       },
       annotations: { readOnlyHint: true, openWorldHint: false }
     },
-    async (input) => safeToolCall("read_files", () => readFilesTool(config, input))
-  );
+    async (input) => invokeTool("read_files", () => readFilesTool(config, input))
+  ));
 
-  server.registerTool(
+  registerBase("list_directory", () => server.registerTool(
     "list_directory",
     {
       title: "List directory",
@@ -277,10 +377,10 @@ export function registerSecureTools(server: McpServer, config: RuntimeConfig): v
       },
       annotations: { readOnlyHint: true, openWorldHint: false }
     },
-    async (input) => safeToolCall("list_directory", () => listDirectoryTool(config, input))
-  );
+    async (input) => invokeTool("list_directory", () => listDirectoryTool(config, input))
+  ));
 
-  server.registerTool(
+  registerBase("grep_files", () => server.registerTool(
     "grep_files",
     {
       title: "Grep files",
@@ -295,10 +395,10 @@ export function registerSecureTools(server: McpServer, config: RuntimeConfig): v
       },
       annotations: { readOnlyHint: true, openWorldHint: false }
     },
-    async (input) => safeToolCall("grep_files", () => grepFilesTool(config, input))
-  );
+    async (input) => invokeTool("grep_files", () => grepFilesTool(config, input))
+  ));
 
-  server.registerTool(
+  registerBase("find_files", () => server.registerTool(
     "find_files",
     {
       title: "Find files",
@@ -311,10 +411,10 @@ export function registerSecureTools(server: McpServer, config: RuntimeConfig): v
       },
       annotations: { readOnlyHint: true, openWorldHint: false }
     },
-    async (input) => safeToolCall("find_files", () => findFilesTool(config, input))
-  );
+    async (input) => invokeTool("find_files", () => findFilesTool(config, input))
+  ));
 
-  server.registerTool(
+  registerBase("project_task_list", () => server.registerTool(
     "project_task_list",
     {
       title: "Project tasks",
@@ -322,14 +422,14 @@ export function registerSecureTools(server: McpServer, config: RuntimeConfig): v
       inputSchema: {},
       annotations: { readOnlyHint: true, openWorldHint: false }
     },
-    async () => safeToolCall("project_task_list", () => projectTaskListTool(config))
-  );
+    async () => invokeTool("project_task_list", () => projectTaskListTool(config))
+  ));
 
-  server.registerTool(
+  registerBase("project_task_run", () => server.registerTool(
     "project_task_run",
     {
       title: "Run project task",
-      description: "Resolve a discovered project task server-side and run it through policy in the fixed sandbox.",
+      description: "Resolve a discovered project task server-side and run it through policy in an isolated Docker task container.",
       inputSchema: {
         name: z.string().min(1).max(200),
         timeoutMs: z.number().int().positive().optional(),
@@ -342,14 +442,14 @@ export function registerSecureTools(server: McpServer, config: RuntimeConfig): v
         openWorldHint: false
       }
     },
-    async (input) => safeToolCall("project_task_run", () => projectTaskRunTool(config, input))
-  );
+    async (input) => invokeTool("project_task_run", () => projectTaskRunTool(config, input))
+  ));
 
-  server.registerTool(
+  registerBase("exec_container", () => server.registerTool(
     "exec_container",
     {
       title: "Execute in Docker sandbox",
-      description: "Run a command through docker exec in the fixed configured sandbox container.",
+      description: "Run a command in an isolated Docker task container with the configured sandbox workspace.",
       inputSchema: {
         command: z.string().min(1),
         workdir: z.string().min(1).optional(),
@@ -363,10 +463,10 @@ export function registerSecureTools(server: McpServer, config: RuntimeConfig): v
         openWorldHint: false
       }
     },
-    async (input) => safeToolCall("exec_container", () => execContainerTool(config, input))
-  );
+    async (input) => invokeTool("exec_container", () => execContainerTool(config, input))
+  ));
 
-  server.registerTool(
+  registerBase("sandbox_task_status", () => server.registerTool(
     "sandbox_task_status",
     {
       title: "Sandbox task status",
@@ -374,10 +474,10 @@ export function registerSecureTools(server: McpServer, config: RuntimeConfig): v
       inputSchema: { taskId: z.string().min(1) },
       annotations: { readOnlyHint: true, openWorldHint: false }
     },
-    async (input) => safeToolCall("sandbox_task_status", () => sandboxTaskStatusTool(config, input))
-  );
+    async (input) => invokeTool("sandbox_task_status", () => sandboxTaskStatusTool(config, input))
+  ));
 
-  server.registerTool(
+  registerBase("sandbox_task_tail", () => server.registerTool(
     "sandbox_task_tail",
     {
       title: "Sandbox task output",
@@ -390,14 +490,14 @@ export function registerSecureTools(server: McpServer, config: RuntimeConfig): v
       },
       annotations: { readOnlyHint: true, openWorldHint: false }
     },
-    async (input) => safeToolCall("sandbox_task_tail", () => sandboxTaskTailTool(config, input))
-  );
+    async (input) => invokeTool("sandbox_task_tail", () => sandboxTaskTailTool(config, input))
+  ));
 
-  server.registerTool(
+  registerBase("sandbox_task_cancel", () => server.registerTool(
     "sandbox_task_cancel",
     {
       title: "Cancel sandbox task",
-      description: "Request termination of one running command inside the fixed sandbox.",
+      description: "Request termination of one running Docker sandbox task and its subprocesses.",
       inputSchema: {
         taskId: z.string().min(1),
         reason: z.string().min(1).optional()
@@ -409,10 +509,10 @@ export function registerSecureTools(server: McpServer, config: RuntimeConfig): v
         openWorldHint: false
       }
     },
-    async (input) => safeToolCall("sandbox_task_cancel", () => sandboxTaskCancelTool(config, input))
-  );
+    async (input) => invokeTool("sandbox_task_cancel", () => sandboxTaskCancelTool(config, input))
+  ));
 
-  server.registerTool(
+  registerBase("sandbox_status", () => server.registerTool(
     "sandbox_status",
     {
       title: "Sandbox status",
@@ -420,10 +520,10 @@ export function registerSecureTools(server: McpServer, config: RuntimeConfig): v
       inputSchema: {},
       annotations: { readOnlyHint: true, openWorldHint: false }
     },
-    async () => safeToolCall("sandbox_status", () => sandboxStatusTool(config))
-  );
+    async () => invokeTool("sandbox_status", () => sandboxStatusTool(config))
+  ));
 
-  server.registerTool(
+  registerBase("sandbox_start", () => server.registerTool(
     "sandbox_start",
     {
       title: "Start sandbox",
@@ -436,10 +536,10 @@ export function registerSecureTools(server: McpServer, config: RuntimeConfig): v
         openWorldHint: false
       }
     },
-    async () => safeToolCall("sandbox_start", () => sandboxStartTool(config))
-  );
+    async () => invokeTool("sandbox_start", () => sandboxStartTool(config))
+  ));
 
-  server.registerTool(
+  registerBase("sandbox_stop", () => server.registerTool(
     "sandbox_stop",
     {
       title: "Stop sandbox",
@@ -452,10 +552,10 @@ export function registerSecureTools(server: McpServer, config: RuntimeConfig): v
         openWorldHint: false
       }
     },
-    async () => safeToolCall("sandbox_stop", () => sandboxStopTool(config))
-  );
+    async () => invokeTool("sandbox_stop", () => sandboxStopTool(config))
+  ));
 
-  server.registerTool(
+  registerBase("workspace_bootstrap", () => server.registerTool(
     "workspace_bootstrap",
     {
       title: "Workspace bootstrap",
@@ -463,10 +563,10 @@ export function registerSecureTools(server: McpServer, config: RuntimeConfig): v
       inputSchema: {},
       annotations: { readOnlyHint: true, openWorldHint: false }
     },
-    async () => safeToolCall("workspace_bootstrap", () => workspaceBootstrapTool(config))
-  );
+    async () => invokeTool("workspace_bootstrap", () => workspaceBootstrapTool(config))
+  ));
 
-  server.registerTool(
+  registerBase("workspace_info", () => server.registerTool(
     "workspace_info",
     {
       title: "Workspace info",
@@ -474,8 +574,8 @@ export function registerSecureTools(server: McpServer, config: RuntimeConfig): v
       inputSchema: {},
       annotations: { readOnlyHint: true, openWorldHint: false }
     },
-    async () => safeToolCall("workspace_info", () => workspaceInfoTool(config))
-  );
+    async () => invokeTool("workspace_info", () => workspaceInfoTool(config))
+  ));
 
   if (config.extensions.enabled) {
     server.registerTool(
@@ -495,7 +595,7 @@ export function registerSecureTools(server: McpServer, config: RuntimeConfig): v
           openWorldHint: true
         }
       },
-      async (input) => safeToolCall("extension_discover", () => extensionDiscoverTool(config, input))
+      async (input) => invokeTool("extension_discover", () => extensionDiscoverTool(config, input))
     );
 
     server.registerTool(
@@ -511,7 +611,7 @@ export function registerSecureTools(server: McpServer, config: RuntimeConfig): v
         },
         annotations: { readOnlyHint: true, openWorldHint: false }
       },
-      async (input) => safeToolCall("skill_read", () => skillReadTool(config, input))
+      async (input) => invokeTool("skill_read", () => skillReadTool(config, input))
     );
 
     if (config.extensions.hostMcpEnabled) {
@@ -534,12 +634,12 @@ export function registerSecureTools(server: McpServer, config: RuntimeConfig): v
             openWorldHint: true
           }
         },
-        async (input) => safeToolCall("mcp_call", () => mcpCallTool(config, input))
+        async (input) => invokeTool("mcp_call", () => mcpCallTool(config, input))
       );
     }
   }
 
-  server.registerTool(
+  registerBase("audit_log_tail", () => server.registerTool(
     "audit_log_tail",
     {
       title: "Audit log tail",
@@ -549,8 +649,8 @@ export function registerSecureTools(server: McpServer, config: RuntimeConfig): v
       },
       annotations: { readOnlyHint: true, openWorldHint: false }
     },
-    async (input) => safeToolCall("audit_log_tail", () => auditLogTailTool(config, input))
-  );
+    async (input) => invokeTool("audit_log_tail", () => auditLogTailTool(config, input))
+  ));
 
   if (config.codexHandoff.enabled) {
     server.registerTool(
@@ -573,7 +673,7 @@ export function registerSecureTools(server: McpServer, config: RuntimeConfig): v
           openWorldHint: false
         }
       },
-      async (input) => safeToolCall("codex_task_create", () => codexTaskCreateTool(config, input))
+      async (input) => invokeTool("codex_task_create", () => codexTaskCreateTool(config, input))
     );
 
     server.registerTool(
@@ -587,7 +687,7 @@ export function registerSecureTools(server: McpServer, config: RuntimeConfig): v
         },
         annotations: { readOnlyHint: true, openWorldHint: false }
       },
-      async (input) => safeToolCall("codex_task_list", () => codexTaskListTool(config, input))
+      async (input) => invokeTool("codex_task_list", () => codexTaskListTool(config, input))
     );
 
     server.registerTool(
@@ -601,7 +701,7 @@ export function registerSecureTools(server: McpServer, config: RuntimeConfig): v
         },
         annotations: { readOnlyHint: true, openWorldHint: false }
       },
-      async (input) => safeToolCall("codex_task_status", () => codexTaskStatusTool(config, input))
+      async (input) => invokeTool("codex_task_status", () => codexTaskStatusTool(config, input))
     );
 
     server.registerTool(
@@ -616,7 +716,7 @@ export function registerSecureTools(server: McpServer, config: RuntimeConfig): v
         },
         annotations: { readOnlyHint: true, openWorldHint: false }
       },
-      async (input) => safeToolCall("codex_task_tail", () => codexTaskTailTool(config, input))
+      async (input) => invokeTool("codex_task_tail", () => codexTaskTailTool(config, input))
     );
 
     server.registerTool(
@@ -635,7 +735,7 @@ export function registerSecureTools(server: McpServer, config: RuntimeConfig): v
           openWorldHint: false
         }
       },
-      async (input) => safeToolCall("codex_task_cancel", () => codexTaskCancelTool(config, input))
+      async (input) => invokeTool("codex_task_cancel", () => codexTaskCancelTool(config, input))
     );
   }
 }
@@ -695,18 +795,145 @@ function applyCorsHeaders(req: IncomingMessage, res: ServerResponse, allowedOrig
   if (!allowedOrigins.includes(originValue)) return;
   res.setHeader("Access-Control-Allow-Origin", originValue);
   res.setHeader("Vary", "Origin");
-  res.setHeader("Access-Control-Allow-Headers", "authorization, content-type, mcp-session-id");
+  res.setHeader(
+    "Access-Control-Allow-Headers",
+    "authorization, content-type, mcp-session-id, mcp-protocol-version, last-event-id"
+  );
+  res.setHeader("Access-Control-Expose-Headers", "mcp-session-id, www-authenticate");
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
 }
 
-function validateBearerToken(req: IncomingMessage, trustedToken: string): boolean {
+type HttpAuthResult =
+  | { ok: true; grantId?: string }
+  | { ok: false; status: 401 | 403; error: string; wwwAuthenticate?: string };
+
+async function authenticateHttpRequest(
+  req: IncomingMessage,
+  config: RuntimeConfig,
+  trustedToken: string,
+  relayJwtVerifier?: RelayJwtVerifier
+): Promise<HttpAuthResult> {
+  if (config.server.authMode !== "relay-jwt") {
+    if (!validateBearerToken(req, trustedToken)) {
+      return { ok: false, status: 401, error: "Unauthorized" };
+    }
+    return { ok: true };
+  }
+
+  // Require the local relay transport header so direct callers to 127.0.0.1
+  // cannot bypass edge revocation checks inside the RelayConnector DO.
+  if (!validateHeaderSecret(req.headers[LOCAL_RELAY_AUTH_HEADER], trustedToken)) {
+    return { ok: false, status: 401, error: "Unauthorized" };
+  }
+
+  const relayJwt = config.server.relayJwt;
+  const resourceMetadataUrl = relayJwt?.resourceMetadataUrl;
+  const requiredScope = relayJwt?.requiredScope ?? "mcp";
+  const bearerToken = extractBearerToken(req);
+  if (!bearerToken) {
+    return {
+      ok: false,
+      status: 401,
+      error: "Unauthorized",
+      wwwAuthenticate: buildBearerChallenge({ resourceMetadataUrl })
+    };
+  }
+  if (!relayJwtVerifier) {
+    return { ok: false, status: 401, error: "Unauthorized" };
+  }
+  const verified = await relayJwtVerifier.verify(bearerToken);
+  if (!verified.ok) {
+    if (verified.code === "insufficient_scope") {
+      return {
+        ok: false,
+        status: 403,
+        error: "Insufficient scope",
+        wwwAuthenticate: buildBearerChallenge({
+          resourceMetadataUrl,
+          error: "insufficient_scope",
+          scope: requiredScope
+        })
+      };
+    }
+    return {
+      ok: false,
+      status: 401,
+      error: "Unauthorized",
+      wwwAuthenticate: buildBearerChallenge({
+        resourceMetadataUrl,
+        error: "invalid_token"
+      })
+    };
+  }
+  return { ok: true, grantId: verified.claims.gid };
+}
+
+function buildBearerChallenge(options: {
+  resourceMetadataUrl?: string;
+  error?: "invalid_token" | "insufficient_scope";
+  scope?: string;
+}): string {
+  const parts: string[] = ['realm="mcp"'];
+  if (options.resourceMetadataUrl) {
+    parts.push(`resource_metadata="${options.resourceMetadataUrl.replace(/"/g, "")}"`);
+  }
+  if (options.error) {
+    parts.push(`error="${options.error}"`);
+  }
+  if (options.scope) {
+    parts.push(`scope="${options.scope.replace(/"/g, "")}"`);
+  }
+  return `Bearer ${parts.join(", ")}`;
+}
+
+function extractBearerToken(req: IncomingMessage): string | null {
   const authorization = req.headers.authorization;
   const value = Array.isArray(authorization) ? authorization[0] : authorization;
-  if (!value?.startsWith("Bearer ")) return false;
-  const providedToken = value.slice("Bearer ".length);
-  const provided = Buffer.from(providedToken);
-  const trusted = Buffer.from(trustedToken);
-  return provided.length === trusted.length && timingSafeEqual(provided, trusted);
+  if (!value) return null;
+  const match = /^Bearer\s+(.+)$/i.exec(value);
+  if (!match) return null;
+  const token = match[1].trim();
+  return token.length > 0 ? token : null;
+}
+
+function validateHeaderSecret(header: string | string[] | undefined, trustedToken: string): boolean {
+  const value = Array.isArray(header) ? header[0] : header;
+  if (!value) return false;
+  return secretEquals(value, trustedToken);
+}
+
+function validateBearerToken(req: IncomingMessage, trustedToken: string): boolean {
+  const providedToken = extractBearerToken(req);
+  if (!providedToken) return false;
+  return secretEquals(providedToken, trustedToken);
+}
+
+function parseRequestPathname(rawUrl: string | undefined): string {
+  try {
+    return new URL(rawUrl ?? "/", "http://127.0.0.1").pathname;
+  } catch {
+    return "";
+  }
+}
+
+function sendAuthError(res: ServerResponse, outcome: Extract<HttpAuthResult, { ok: false }>): void {
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+    "cache-control": "no-store"
+  };
+  if (outcome.wwwAuthenticate) {
+    headers["www-authenticate"] = outcome.wwwAuthenticate;
+  }
+  res.writeHead(outcome.status, headers);
+  res.end(JSON.stringify({ error: outcome.error }));
+}
+
+function sendMethodNotAllowed(res: ServerResponse, allow: string, message: string): void {
+  res.writeHead(405, {
+    "content-type": "application/json",
+    allow
+  });
+  res.end(JSON.stringify({ error: message }));
 }
 
 async function readJsonBody(req: IncomingMessage): Promise<unknown> {

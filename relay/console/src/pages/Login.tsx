@@ -34,7 +34,7 @@ export function Login({ onSuccess }: { onSuccess: () => void }) {
             <Lock className="h-5 w-5" />
           </div>
           <CardTitle>MCP RepoBridge Relay</CardTitle>
-          <CardDescription>Sign in with the relay admin token to manage connectors.</CardDescription>
+          <CardDescription>Sign in with the relay admin password to manage connectors.</CardDescription>
         </CardHeader>
         <CardContent>
           <form onSubmit={submit} className="flex flex-col gap-4">

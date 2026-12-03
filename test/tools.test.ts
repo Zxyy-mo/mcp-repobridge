@@ -9,6 +9,7 @@ import { readFileTool } from "../src/tools/readFile.js";
 import { readFilesTool } from "../src/tools/readFiles.js";
 import { workspaceInfoTool } from "../src/tools/workspaceInfo.js";
 import { workspaceBootstrapTool } from "../src/tools/workspaceBootstrap.js";
+import { projectServiceStatePath } from "../src/utils/serviceState.js";
 import { auditLogTailTool } from "../src/tools/auditLogTail.js";
 import { testConfig } from "./helpers.js";
 
@@ -104,6 +105,67 @@ describe("file tools", () => {
     expect(result.matches[0]).toMatchObject({ path: "src/app.ts", line: 1 });
   });
 
+  it("applies the same secret path policy to direct reads, listings, and search", async () => {
+    const root = await makeWorkspace();
+    await fs.mkdir(path.join(root, "src", "config"), { recursive: true });
+    await fs.mkdir(path.join(root, ".AWS"));
+    await fs.mkdir(path.join(root, ".EnV.sample"));
+    await fs.writeFile(path.join(root, "src", "config", "app.ts"), "needle");
+    await fs.writeFile(path.join(root, ".AWS", "notes.txt"), "needle");
+    await fs.writeFile(path.join(root, ".EnV.sample", "notes.txt"), "needle");
+    await fs.writeFile(path.join(root, ".ENV.LOCAL"), "needle");
+    await fs.writeFile(path.join(root, "CONFIG"), "needle");
+    await fs.symlink(path.join(root, ".ENV.LOCAL"), path.join(root, "linked.txt"));
+    const config = testConfig(root, { audit: { enabled: false } });
+
+    await expect(readFileTool(config, { path: "src/config/app.ts" })).resolves.toMatchObject({ content: "needle" });
+    await expect(readFileTool(config, { path: "linked.txt" })).rejects.toThrow(/Secret-like file/);
+    await expect(readFileTool(config, { path: ".AWS/notes.txt" })).rejects.toThrow(/Secret-like path/);
+    await expect(listDirectoryTool(config, { path: "." })).resolves.toMatchObject({ entries: [{ name: "src" }] });
+    await expect(listDirectoryTool(config, { path: "src" })).resolves.toMatchObject({ entries: [{ name: "config" }] });
+    await expect(listDirectoryTool(config, { path: "src/config" })).resolves.toMatchObject({ entries: [{ name: "app.ts" }] });
+    const found = await findFilesTool(config, { pattern: "**/*" });
+    expect(found.results.map((result) => result.path)).toEqual(["src", "src/config", "src/config/app.ts"]);
+    const grep = await grepFilesTool(config, { pattern: "needle" });
+    expect(grep.matches.map((match) => match.path)).toEqual(["src/config/app.ts"]);
+  });
+
+  it("skips directory and file symlinks while searching", async () => {
+    const root = await makeWorkspace();
+    const other = await makeWorkspace();
+    await fs.writeFile(path.join(root, "example.txt"), "needle");
+    await fs.writeFile(path.join(other, "example.txt"), "outside");
+    await fs.symlink(other, path.join(root, "link-dir"));
+    await fs.symlink(path.join(root, "example.txt"), path.join(root, "link-file.txt"));
+    await fs.symlink("missing.txt", path.join(root, "dangling"));
+    const config = testConfig(root, { audit: { enabled: false } });
+
+    const grep = await grepFilesTool(config, { pattern: "needle" });
+    expect(grep.matches.map((match) => match.path)).toEqual(["example.txt"]);
+    const found = await findFilesTool(config, { pattern: "**/*" });
+    expect(found.results.map((result) => result.path)).toEqual(["example.txt"]);
+    await expect(findFilesTool(config, { pattern: "*.txt", path: "link-dir" })).rejects.toThrow(/Symlink path is blocked/);
+    await expect(grepFilesTool(config, { pattern: "needle", path: "link-file.txt" })).rejects.toThrow(/Symlink path is blocked/);
+  });
+
+  it("bounds scan bytes and match text, with continuation after a page without matches", async () => {
+    const root = await makeWorkspace();
+    const large = await fs.open(path.join(root, "large.bin"), "w");
+    await large.truncate(16 * 1024 * 1024);
+    await large.close();
+    await fs.writeFile(path.join(root, "text.txt"), `${"x".repeat(5000)}needle`);
+    const config = testConfig(root, { workspace: { maxReadBytes: 16 * 1024 * 1024 }, audit: { enabled: false } });
+
+    const first = await grepFilesTool(config, { pattern: "needle" });
+    expect(first).toMatchObject({ matches: [], truncated: true, nextCursor: expect.any(String) });
+    const second = await grepFilesTool(config, { pattern: "needle", cursor: first.nextCursor });
+    expect(second.matches[0]).toMatchObject({ column: 5001, textTruncated: true });
+    expect(second.matches[0]?.text.length).toBeLessThan(5000);
+    expect(second.matches[0]?.text).toContain("needle");
+    expect(second.truncated).toBe(false);
+    await expect(grepFilesTool(config, { pattern: "x".repeat(1000) })).rejects.toThrow(/pattern must be between/);
+  });
+
   it("grep_files continues from a query-bound cursor", async () => {
     const root = await makeWorkspace();
     await fs.writeFile(path.join(root, "a.txt"), "needle one\nneedle two\n");
@@ -148,7 +210,7 @@ describe("file tools", () => {
     await readFileTool(config, { path: "file.txt" });
     await expect(readFileTool(config, { path: ".env" })).rejects.toThrow();
 
-    const auditText = await fs.readFile(path.join(root, ".secure-mcp", "audit.log"), "utf8");
+    const auditText = await fs.readFile(projectServiceStatePath(root, "audit.log"), "utf8");
     const records = auditText.trim().split("\n").map((line) => JSON.parse(line) as { tool: string; action: string });
     expect(records).toMatchObject([
       { tool: "read_file", action: "allow" },
@@ -184,39 +246,41 @@ describe("file tools", () => {
     expect(result.sandbox.startMode).toBe("manual");
   });
 
-  it("audit_log_tail caps records from the fixed audit log", async () => {
+  it("audit_log_tail caps records from the service audit log", async () => {
     const root = await makeWorkspace();
-    const config = testConfig(root, { audit: { enabled: false } });
-    await fs.mkdir(path.join(root, ".secure-mcp"), { recursive: true });
-    await fs.writeFile(path.join(root, ".secure-mcp", "audit.log"), [
-      JSON.stringify({ tool: "one" }),
-      JSON.stringify({ tool: "two" }),
-      JSON.stringify({ tool: "three" })
-    ].join("\n"));
+    const config = testConfig(root);
+    await fs.mkdir(path.dirname(projectServiceStatePath(root, "audit.log")), { recursive: true });
+    const fields = { timestamp: "2026-01-01T00:00:00Z", action: "allow" };
+    await fs.writeFile(projectServiceStatePath(root, "audit.log"), [
+      JSON.stringify({ ...fields, tool: "one" }),
+      JSON.stringify({ ...fields, tool: "two" }),
+      JSON.stringify({ ...fields, tool: "three" })
+    ].join("\n"), { mode: 0o600 });
 
     const result = await auditLogTailTool(config, { lines: 2 });
-    expect(result.records).toEqual([{ tool: "two" }, { tool: "three" }]);
+    expect(result.records).toEqual([{ ...fields, tool: "two" }, { ...fields, tool: "three" }]);
     expect(result.truncated).toBe(true);
   });
 
   it("audit_log_tail scans backward across chunk boundaries without loading the whole file", async () => {
     const root = await makeWorkspace();
-    const config = testConfig(root, { audit: { enabled: false } });
-    await fs.mkdir(path.join(root, ".secure-mcp"), { recursive: true });
+    const config = testConfig(root);
+    await fs.mkdir(path.dirname(projectServiceStatePath(root, "audit.log")), { recursive: true });
     // Force multiple 64 KiB backward-read chunks and include multi-byte UTF-8
     // near a chunk boundary to prove codepoints are never split.
     const padding = "x".repeat(70 * 1024);
+    const fields = { timestamp: "2026-01-01T00:00:00Z", action: "allow" };
     const lines = [
-      JSON.stringify({ tool: "padding", note: padding }),
-      JSON.stringify({ tool: "unicode", note: "文件路径 café 🚀" }),
-      JSON.stringify({ tool: "last" })
+      JSON.stringify({ ...fields, tool: "padding", note: padding }),
+      JSON.stringify({ ...fields, tool: "unicode", note: "文件路径 café 🚀" }),
+      JSON.stringify({ ...fields, tool: "last" })
     ];
-    await fs.writeFile(path.join(root, ".secure-mcp", "audit.log"), lines.join("\n"));
+    await fs.writeFile(projectServiceStatePath(root, "audit.log"), lines.join("\n"), { mode: 0o600 });
 
     const result = await auditLogTailTool(config, { lines: 2 });
     expect(result.records).toEqual([
-      { tool: "unicode", note: "文件路径 café 🚀" },
-      { tool: "last" }
+      { ...fields, tool: "unicode", note: "文件路径 café 🚀" },
+      { ...fields, tool: "last" }
     ]);
     expect(result.truncated).toBe(true);
   });

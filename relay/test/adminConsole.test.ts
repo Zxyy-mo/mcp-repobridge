@@ -1,7 +1,10 @@
-import { SELF } from "cloudflare:test";
+import { SELF, env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
+import { sha256Hex } from "../src/security.js";
+import worker from "../src/worker.js";
 
 const ADMIN_TOKEN = "test-admin-token";
+const ADMIN_PASSWORD = "test-admin-password";
 const ADMIN = `Bearer ${ADMIN_TOKEN}`;
 
 function uniqueConnectorId(): string {
@@ -35,6 +38,33 @@ describe("GET /healthz and static fallback", () => {
 });
 
 describe("POST /admin/session (login)", () => {
+  it("keeps the machine token and the human password scoped to their respective entry points", async () => {
+    const login = await SELF.fetch("http://relay.test/admin/session", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ password: ADMIN_TOKEN })
+    });
+    expect(login.status).toBe(401);
+    const api = await SELF.fetch("http://relay.test/admin/connectors", {
+      headers: { Authorization: `Bearer ${ADMIN_PASSWORD}` }
+    });
+    expect(api.status).toBe(401);
+  });
+
+  it("uses the legacy token for login when the human password is unset", async () => {
+    const response = await worker.fetch(new Request("http://relay.test/admin/session", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ password: ADMIN_TOKEN })
+    }), {
+      CONNECTOR: env.CONNECTOR,
+      REGISTRY: env.REGISTRY,
+      RELAY_ADMIN_TOKEN: ADMIN_TOKEN
+    });
+    expect(response.status).toBe(200);
+    expect(extractSessionCookie(response)).toMatch(/^relay_session=/);
+  });
+
   it("rejects an empty body", async () => {
     const response = await SELF.fetch("http://relay.test/admin/session", { method: "POST" });
     expect(response.status).toBe(401);
@@ -54,7 +84,7 @@ describe("POST /admin/session (login)", () => {
     const response = await SELF.fetch("http://relay.test/admin/session", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ password: ADMIN_TOKEN })
+      body: JSON.stringify({ password: ADMIN_PASSWORD })
     });
     expect(response.status).toBe(200);
     const setCookie = response.headers.get("Set-Cookie") ?? "";
@@ -70,7 +100,7 @@ describe("POST /admin/session (login)", () => {
     const loginResponse = await SELF.fetch("http://relay.test/admin/session", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ password: ADMIN_TOKEN })
+      body: JSON.stringify({ password: ADMIN_PASSWORD })
     });
     const cookie = extractSessionCookie(loginResponse);
 
@@ -78,6 +108,76 @@ describe("POST /admin/session (login)", () => {
       headers: { Cookie: cookie }
     });
     expect(listResponse.status).toBe(200);
+  });
+
+  it("requires exact same-origin Origin and X-Relay-Console header on cookie-authenticated mutations (CSRF guard)", async () => {
+    const id = uniqueConnectorId();
+    const loginResponse = await SELF.fetch("http://relay.test/admin/session", {
+      method: "POST",
+      headers: { "content-type": "application/json", Origin: "http://relay.test" },
+      body: JSON.stringify({ password: ADMIN_PASSWORD })
+    });
+    expect(loginResponse.status).toBe(200);
+    const cookie = extractSessionCookie(loginResponse);
+
+    // Cross-origin login attempt must be rejected
+    const badOriginLogin = await SELF.fetch("http://relay.test/admin/session", {
+      method: "POST",
+      headers: { "content-type": "application/json", Origin: "http://evil.relay.test" },
+      body: JSON.stringify({ password: ADMIN_PASSWORD })
+    });
+    expect(badOriginLogin.status).toBe(403);
+
+    // Cookie-authenticated mutation without Origin -> 403
+    expect(
+      (
+        await SELF.fetch(`http://relay.test/admin/connectors/${id}`, {
+          method: "POST",
+          headers: { Cookie: cookie, "content-type": "application/json", "X-Relay-Console": "1" },
+          body: JSON.stringify({ authMode: "oauth" })
+        })
+      ).status
+    ).toBe(403);
+
+    // Cookie-authenticated mutation with cross-site/sibling Origin -> 403
+    expect(
+      (
+        await SELF.fetch(`http://relay.test/admin/connectors/${id}`, {
+          method: "POST",
+          headers: {
+            Cookie: cookie,
+            Origin: "http://sibling.relay.test",
+            "content-type": "application/json",
+            "X-Relay-Console": "1"
+          },
+          body: JSON.stringify({ authMode: "oauth" })
+        })
+      ).status
+    ).toBe(403);
+
+    // Cookie-authenticated mutation with same-origin Origin but missing X-Relay-Console -> 403
+    expect(
+      (
+        await SELF.fetch(`http://relay.test/admin/connectors/${id}`, {
+          method: "POST",
+          headers: { Cookie: cookie, Origin: "http://relay.test", "content-type": "application/json" },
+          body: JSON.stringify({ authMode: "oauth" })
+        })
+      ).status
+    ).toBe(403);
+
+    // Exact same-origin Origin + X-Relay-Console: 1 -> 201
+    const okCreate = await SELF.fetch(`http://relay.test/admin/connectors/${id}`, {
+      method: "POST",
+      headers: {
+        Cookie: cookie,
+        Origin: "http://relay.test",
+        "X-Relay-Console": "1",
+        "content-type": "application/json"
+      },
+      body: JSON.stringify({ authMode: "oauth" })
+    });
+    expect(okCreate.status).toBe(201);
   });
 
   it("bearer token auth still works independently of any session cookie", async () => {
@@ -105,7 +205,7 @@ describe("DELETE /admin/session (logout)", () => {
     const loginResponse = await SELF.fetch("http://relay.test/admin/session", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ password: ADMIN_TOKEN })
+      body: JSON.stringify({ password: ADMIN_PASSWORD })
     });
     const cookie = extractSessionCookie(loginResponse);
 
@@ -177,11 +277,12 @@ describe("login lockout over HTTP", () => {
   // this file's single global registry singleton, which stays locked for
   // real minutes afterward. Ordered last so it cannot affect the tests above.
   it("locks out after repeated failed attempts and blocks even the correct password", async () => {
+    const headers = { "content-type": "application/json", "CF-Connecting-IP": "192.0.2.10" };
     let lastStatus = 0;
     for (let i = 0; i < 5; i += 1) {
       const response = await SELF.fetch("http://relay.test/admin/session", {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers,
         body: JSON.stringify({ password: "wrong-again" })
       });
       lastStatus = response.status;
@@ -190,10 +291,41 @@ describe("login lockout over HTTP", () => {
 
     const correctPasswordResponse = await SELF.fetch("http://relay.test/admin/session", {
       method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ password: ADMIN_TOKEN })
+      headers,
+      body: JSON.stringify({ password: ADMIN_PASSWORD })
     });
     expect(correctPasswordResponse.status).toBe(429);
     expect(correctPasswordResponse.headers.get("Retry-After")).toBeTruthy();
+  });
+});
+
+describe("admin credential API quotas", () => {
+  it("limits login, Bearer, and session verification independently before checking credentials", async () => {
+    const registry = env.REGISTRY.get(env.REGISTRY.idFromName("registry"));
+    const ip = "192.0.2.27";
+    const ipHash = await sha256Hex(ip);
+    await runInDurableObject(registry, (_instance, state) => {
+      for (const [lane, count] of [["console-login", 12], ["admin-bearer", 120], ["console-session", 120]] as const) {
+        state.storage.sql.exec(
+          "INSERT INTO request_rate_limits (bucket, request_count, expires_at) VALUES (?, ?, ?)",
+          `${lane}:ip:${ipHash}`, count, Date.now() + 60_000
+        );
+      }
+    });
+    const headers = { "CF-Connecting-IP": ip };
+    const responses = await Promise.all([
+      SELF.fetch("http://relay.test/admin/session", {
+        method: "POST",
+        headers: { ...headers, "content-type": "application/json" },
+        body: JSON.stringify({ password: ADMIN_PASSWORD })
+      }),
+      SELF.fetch("http://relay.test/admin/connectors", { headers: { ...headers, Authorization: ADMIN } }),
+      SELF.fetch("http://relay.test/admin/connectors", { headers: { ...headers, Cookie: "relay_session=example" } })
+    ]);
+    for (const response of responses) {
+      expect(response.status).toBe(429);
+      expect(Number(response.headers.get("Retry-After"))).toBeGreaterThan(0);
+      expect(Number(response.headers.get("Retry-After"))).toBeLessThanOrEqual(60);
+    }
   });
 });

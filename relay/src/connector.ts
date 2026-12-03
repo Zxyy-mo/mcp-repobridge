@@ -47,11 +47,25 @@ import {
 } from "./protocol.js";
 import { generatePairingSecret, secretMatchesHash, sha256Hex } from "./security.js";
 import type { ConnectorRegistry } from "./registry.js";
+import { ConnectorOAuth, ensureOAuthTables, oauthErrorResponse } from "./connectorOAuth.js";
+import {
+  applyOAuthCors,
+  buildWwwAuthenticateHeader,
+  matchOAuthAdminRoute,
+  matchOAuthRoute,
+  resolveCanonicalOrigin,
+  type ConnectorAuthMode
+} from "./oauth.js";
 
 export interface Env {
-  CONNECTOR: DurableObjectNamespace;
+  CONNECTOR: DurableObjectNamespace<RelayConnector>;
   REGISTRY: DurableObjectNamespace<ConnectorRegistry>;
-  RELAY_ADMIN_TOKEN: string;
+  RELAY_ADMIN_TOKEN?: string;
+  RELAY_ADMIN_PASSWORD?: string;
+  RELAY_PUBLIC_ORIGIN?: string;
+  RELAY_OAUTH_ALLOW_LOOPBACK_REDIRECTS?: string;
+  RELAY_OAUTH_ALLOW_VERTEX_REDIRECT?: string;
+  RELAY_OAUTH_ALLOWED_ORIGINS?: string;
   // Bound only when relay/console has been built and wrangler.toml's
   // [assets] block is active; see worker.ts's static-asset fallback.
   ASSETS?: Fetcher;
@@ -115,6 +129,7 @@ type PendingProxyRequest = {
   // Which runner connection this request was sent down. Frames and close
   // events from any other connection never touch it.
   attachId: string;
+  grantId?: string;
   controller: ReadableStreamDefaultController<Uint8Array>;
   headTimer: ReturnType<typeof setTimeout> | null;
   headSettled: boolean;
@@ -125,23 +140,29 @@ type PendingProxyRequest = {
 };
 
 export class RelayConnector extends DurableObject<Env> {
+  readonly #oauth: ConnectorOAuth;
   private activeAttachId: string | null = null;
   private readonly pending = new Map<string, PendingProxyRequest>();
   private awakeGuard: ReturnType<typeof setInterval> | null = null;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
+    this.#oauth = new ConnectorOAuth(ctx.storage, env, (grantIds) => this.abortGrantStreams(grantIds));
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair(KEEPALIVE_PING, KEEPALIVE_PONG));
     ctx.blockConcurrencyWhile(async () => {
-      this.activeAttachId = (await ctx.storage.get<string>("activeAttachId")) ?? null;
+      ensureOAuthTables(ctx.storage.sql);
+      this.activeAttachId = ctx.storage.kv.get<string>("activeAttachId") ?? null;
     });
   }
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
 
-    const mcpMatch = url.pathname.match(/^\/mcp\/[^/]+$/);
-    if (mcpMatch) return this.handleProxy(request);
+    const mcpMatch = url.pathname.match(/^\/mcp\/([^/]+)$/);
+    if (mcpMatch) return this.handleMcp(request, mcpMatch[1]);
+
+    const oauthRoute = matchOAuthRoute(url.pathname, request.method);
+    if (oauthRoute) return this.#oauth.fetch(request, oauthRoute);
 
     const attachMatch = url.pathname.match(/^\/relay\/[^/]+\/attach$/);
     if (attachMatch) return this.handleAttach(request);
@@ -154,31 +175,116 @@ export class RelayConnector extends DurableObject<Env> {
       if (request.method === "POST") return this.handleProvision(request, adminMatch[1]);
       if (request.method === "DELETE") return this.handleRevoke(adminMatch[1]);
       if (request.method === "GET") return this.handleStatus();
+      if (request.method === "PATCH") return this.handlePatch(request, adminMatch[1]);
     }
 
-    return new Response("Not found", { status: 404 });
+    const oauthAdmin = matchOAuthAdminRoute(url.pathname, request.method);
+    if (oauthAdmin) return this.#oauth.admin(request, oauthAdmin);
+    return jsonResponse(404, { error: "Not found." });
   }
 
   // ---- admin operations -------------------------------------------------
 
   private async handleProvision(request: Request, connectorId: string): Promise<Response> {
-    const existing = await this.ctx.storage.get<string>("pairingSecretHash");
-    if (existing) {
-      return jsonResponse(409, {
-        error: "Connector already provisioned. Use POST /admin/connectors/:id/rotate for a new pairing secret."
-      });
-    }
-    const body = await readJsonBody(request);
-    const label = typeof body?.label === "string" ? body.label.slice(0, 200) : null;
-    const pairingSecret = generatePairingSecret();
-    const now = new Date().toISOString();
-    await this.ctx.storage.put({
-      pairingSecretHash: await sha256Hex(pairingSecret),
-      label,
-      createdAt: now
+    const storage = this.ctx.storage;
+    const conflict = () => jsonResponse(409, {
+      error: "Connector already provisioned. Use POST /admin/connectors/:id/rotate for a new pairing secret."
     });
-    await this.syncRegistry((registry) => registry.recordProvisioned(connectorId, label, now));
-    return jsonResponse(201, { pairingSecret, label, createdAt: now });
+    if (storage.kv.get("pairingSecretHash")) return conflict();
+
+    const body = await readJsonBody(request);
+    if (body?.authMode !== undefined && !isConnectorAuthMode(body.authMode)) {
+      return jsonResponse(400, { error: "Invalid authMode." });
+    }
+    const label = typeof body?.label === "string" ? body.label.slice(0, 200) : null;
+    const authMode = body?.authMode ?? "bearer";
+    const authGeneration = crypto.randomUUID();
+    const pairingSecret = generatePairingSecret();
+    const pairingSecretHash = await sha256Hex(pairingSecret);
+    if (storage.kv.get("pairingSecretHash")) return conflict();
+    const createdAt = new Date().toISOString();
+    await storage.put({ pairingSecretHash, label, authMode, authGeneration, createdAt });
+    await this.syncRegistry((registry) => registry.recordProvisioned(connectorId, label, createdAt, authMode));
+    return jsonResponse(201, { pairingSecret, label, authMode, authGeneration, createdAt });
+  }
+
+  private async handlePatch(request: Request, connectorId: string): Promise<Response> {
+    const storage = this.ctx.storage;
+    const kv = storage.kv;
+    const notFound = () => jsonResponse(404, { error: "Connector is not provisioned yet." });
+    if (!kv.get("pairingSecretHash")) return notFound();
+    const body = await readJsonBody(request);
+    if (!kv.get("pairingSecretHash")) return notFound();
+    if (!body || Array.isArray(body) || (body.label !== undefined && body.label !== null && typeof body.label !== "string")) {
+      return jsonResponse(400, { error: "Invalid connector update." });
+    }
+    if (body.authMode !== undefined && !isConnectorAuthMode(body.authMode)) {
+      return jsonResponse(400, { error: "Invalid authMode." });
+    }
+
+    const originalMode = this.#oauth.authMode;
+    const originalGeneration = this.#oauth.authGeneration;
+    const originalPairingHash = kv.get<string>("pairingSecretHash");
+    const authMode = body.authMode ?? originalMode;
+    const modeChanged = authMode !== originalMode;
+    const planned = body.nextAuthGeneration !== undefined || body.expectedAuthGeneration !== undefined;
+    const stale = () => jsonResponse(409, { error: "Connector credentials changed during authentication mode preparation." });
+    if (planned) {
+      if (!isConnectorAuthMode(body.authMode) ||
+        !(typeof body.expectedAuthGeneration === "string" || body.expectedAuthGeneration === null) ||
+        typeof body.nextAuthGeneration !== "string" ||
+        !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(body.nextAuthGeneration) ||
+        body.nextAuthGeneration === body.expectedAuthGeneration) {
+        return jsonResponse(400, { error: "Invalid authentication mode transition." });
+      }
+      if (!modeChanged || body.expectedAuthGeneration !== originalGeneration) return stale();
+    }
+    const authGeneration = modeChanged ? (body.nextAuthGeneration ?? crypto.randomUUID()) : originalGeneration;
+    const nextPairingSecret = modeChanged ? generatePairingSecret() : null;
+    const nextPairingSecretHash = nextPairingSecret ? await sha256Hex(nextPairingSecret) : null;
+    if (!kv.get("pairingSecretHash")) return notFound();
+    if (this.#oauth.authMode !== originalMode || this.#oauth.authGeneration !== originalGeneration ||
+      kv.get<string>("pairingSecretHash") !== originalPairingHash) return stale();
+    const label = body.label === undefined ? kv.get<string | null>("label") ?? null : typeof body.label === "string" ? body.label.slice(0, 200) : null;
+    const createdAt = kv.get<string>("createdAt") ?? null;
+    const now = new Date().toISOString();
+    const rotatedAt = modeChanged ? now : kv.get<string>("rotatedAt") ?? null;
+    storage.transactionSync(() => {
+      if (body.label !== undefined) kv.put("label", label);
+      if (modeChanged) {
+        kv.put("authMode", authMode);
+        kv.put("authGeneration", authGeneration);
+        if (nextPairingSecretHash) {
+          kv.put("pairingSecretHash", nextPairingSecretHash);
+          kv.put("rotatedAt", now);
+        }
+        this.#oauth.invalidateAuthorization();
+      }
+    });
+    if (modeChanged) {
+      // Switching auth mode must immediately terminate all open proxy streams AND
+      // detach/invalidate the old runner so an OAuth runner can never stay attached
+      // after switching to Bearer (or vice versa).
+      this.failAllPending("Connector authentication mode changed.");
+      await this.detachRunner(CLOSE_ROTATED, "authentication mode changed");
+    }
+    await this.syncRegistry(async (registry) => {
+      await registry.recordUpdated(connectorId, {
+        label: body.label === undefined ? undefined : label,
+        authMode: body.authMode === undefined ? undefined : authMode
+      });
+      if (modeChanged) {
+        await registry.recordRotated(connectorId, now);
+      }
+    });
+    return jsonResponse(200, {
+      label,
+      authMode,
+      authGeneration,
+      createdAt,
+      rotatedAt,
+      ...(nextPairingSecret ? { pairingSecret: nextPairingSecret } : {})
+    });
   }
 
   private async handleRotate(connectorId: string): Promise<Response> {
@@ -194,11 +300,18 @@ export class RelayConnector extends DurableObject<Env> {
     });
     await this.detachRunner(CLOSE_ROTATED, "pairing secret rotated");
     await this.syncRegistry((registry) => registry.recordRotated(connectorId, now));
-    return jsonResponse(200, { pairingSecret, rotatedAt: now });
+    return jsonResponse(200, {
+      pairingSecret,
+      rotatedAt: now,
+      authMode: this.#oauth.authMode,
+      authGeneration: this.#oauth.authGeneration,
+      supportsPlannedAuthModeChange: true
+    });
   }
 
   private async handleRevoke(connectorId: string): Promise<Response> {
     await this.ctx.storage.deleteAll();
+    ensureOAuthTables(this.ctx.storage.sql);
     // After deleteAll, so an attach that already passed its secret check but
     // has not yet finished is either rejected by the re-check or closed here.
     await this.detachRunner(CLOSE_REVOKED, "connector revoked");
@@ -220,22 +333,17 @@ export class RelayConnector extends DurableObject<Env> {
   }
 
   private async handleStatus(): Promise<Response> {
-    const pairingSecretHash = await this.ctx.storage.get<string>("pairingSecretHash");
-    const [label, createdAt, rotatedAt, lastAttachAt] = await Promise.all([
-      this.ctx.storage.get<string | null>("label"),
-      this.ctx.storage.get<string>("createdAt"),
-      this.ctx.storage.get<string>("rotatedAt"),
-      this.ctx.storage.get<string>("lastAttachAt")
-    ]);
+    const kv = this.ctx.storage.kv;
     // Derived from the live socket rather than cached in a field, so it stays
     // correct across hibernation and after the runner disconnects.
     const socket = this.activeRunnerSocket();
     return jsonResponse(200, {
-      provisioned: Boolean(pairingSecretHash),
-      label: label ?? null,
-      createdAt: createdAt ?? null,
-      rotatedAt: rotatedAt ?? null,
-      lastAttachAt: lastAttachAt ?? null,
+      provisioned: Boolean(kv.get("pairingSecretHash")),
+      label: kv.get<string | null>("label") ?? null,
+      createdAt: kv.get<string>("createdAt") ?? null,
+      rotatedAt: kv.get<string>("rotatedAt") ?? null,
+      lastAttachAt: kv.get<string>("lastAttachAt") ?? null,
+      ...this.#oauth.adminStatus,
       runnerAttached: socket !== null,
       runner: socket ? (readAttachment(socket)?.runner ?? null) : null
     });
@@ -281,10 +389,59 @@ export class RelayConnector extends DurableObject<Env> {
 
   // ---- HTTP -> WebSocket proxy -----------------------------------------
 
-  private async handleProxy(request: Request): Promise<Response> {
-    if (!(await this.ctx.storage.get<string>("pairingSecretHash"))) {
+  private async handleMcp(request: Request, connectorId: string): Promise<Response> {
+    if (!this.ctx.storage.kv.get("pairingSecretHash")) {
       return jsonResponse(404, { error: "Connector is not provisioned." });
     }
+    if (this.#oauth.authMode === "bearer") return this.handleProxy(request, connectorId);
+
+    const requestOrigin = request.headers.get("Origin");
+    const corsOrigin = this.allowedCorsOrigin(requestOrigin);
+    const preflight = request.method === "OPTIONS";
+    let response: Response;
+    try {
+      const origin = resolveCanonicalOrigin(request, this.env);
+      if (preflight) {
+        response = requestOrigin !== null && !corsOrigin
+          ? jsonResponse(403, { error: "Origin is not allowed." })
+          : new Response(null, { status: 204 });
+      } else {
+        response = await this.handleOAuthProxy(request, connectorId, origin);
+      }
+    } catch (error) {
+      response = oauthErrorResponse(error);
+    }
+    applyOAuthCors(response.headers, corsOrigin, preflight);
+    return response;
+  }
+
+  private allowedCorsOrigin(requestOrigin: string | null): string | null {
+    if (requestOrigin === "https://gemini.google.com") return requestOrigin;
+    const configured = this.env.RELAY_OAUTH_ALLOWED_ORIGINS?.split(",").map((origin) => origin.trim()) ?? [];
+    return requestOrigin && configured.includes(requestOrigin) ? requestOrigin : null;
+  }
+
+  private async handleOAuthProxy(request: Request, connectorId: string, origin: string): Promise<Response> {
+    const generation = this.#oauth.authGeneration;
+    const authorization = request.headers.get("Authorization");
+    const token = /^Bearer +([^\s,]+)$/i.exec(authorization ?? "")?.[1];
+    if (!token || !generation) return oauthChallenge(origin, connectorId, authorization === null ? undefined : "invalid_token");
+
+    const verification = await this.#oauth.verifyAccessToken(token, origin, connectorId, generation);
+    if (!verification.ok || !this.#oauth.isActiveGrant(verification.claims.gid, generation)) {
+      return oauthChallenge(origin, connectorId, "invalid_token");
+    }
+    if (!verification.claims.scope.split(" ").includes("mcp")) {
+      return oauthChallenge(origin, connectorId, "insufficient_scope");
+    }
+    return this.handleProxy(request, connectorId, { origin, generation, grantId: verification.claims.gid });
+  }
+
+  private async handleProxy(
+    request: Request,
+    connectorId: string,
+    auth?: { origin: string; generation: string; grantId: string }
+  ): Promise<Response> {
     if (!this.activeRunnerSocket()) {
       return jsonResponse(503, { error: "No relay runner is connected for this connector." });
     }
@@ -292,6 +449,21 @@ export class RelayConnector extends DurableObject<Env> {
     const bodyBytes = await readBoundedBody(request);
     if (bodyBytes === "too-large") {
       return jsonResponse(413, { error: "Request body exceeds the relay limit." });
+    }
+
+    // Body reads yield. Revalidate the grant and mode before dispatching.
+    if (auth && !this.#oauth.isActiveGrant(auth.grantId, auth.generation)) {
+      return oauthChallenge(auth.origin, connectorId, "invalid_token");
+    }
+    if (!auth && this.#oauth.authMode === "oauth") {
+      let response: Response;
+      try {
+        response = oauthChallenge(resolveCanonicalOrigin(request, this.env), connectorId, "invalid_token");
+      } catch (error) {
+        response = oauthErrorResponse(error);
+      }
+      applyOAuthCors(response.headers, this.allowedCorsOrigin(request.headers.get("Origin")));
+      return response;
     }
 
     // Resolve again: the runner may have been replaced while the body was read.
@@ -314,7 +486,7 @@ export class RelayConnector extends DurableObject<Env> {
 
     const outcome = await new Promise<ResponseHead | Error>((settleHead) => {
       const headTimer = setTimeout(() => this.timeOutRequest(id), this.headTimeoutMs());
-      this.pending.set(id, { attachId, controller, headTimer, headSettled: false, eventStream: false, tail: "", settleHead });
+      this.pending.set(id, { attachId, grantId: auth?.grantId, controller, headTimer, headSettled: false, eventStream: false, tail: "", settleHead });
       this.refreshAwakeGuard();
       // enable_request_signal (wrangler.toml): the runtime aborts this when it
       // notices the client is gone. On local workerd that happened after a
@@ -539,6 +711,13 @@ export class RelayConnector extends DurableObject<Env> {
     }
   }
 
+  private abortGrantStreams(grantIds?: readonly string[]): void {
+    const revoked = grantIds && new Set(grantIds);
+    for (const [id, pending] of this.pending) {
+      if (pending.grantId && (!revoked || revoked.has(pending.grantId))) this.abandonRequest(id);
+    }
+  }
+
   private failAllPending(reason: string): void {
     for (const id of [...this.pending.keys()]) this.failRequest(id, reason);
   }
@@ -698,6 +877,20 @@ async function readJsonBody(request: Request): Promise<Record<string, unknown> |
   } catch {
     return null;
   }
+}
+
+function isConnectorAuthMode(value: unknown): value is ConnectorAuthMode {
+  return value === "bearer" || value === "oauth";
+}
+
+function oauthChallenge(origin: string, connectorId: string, error?: "invalid_token" | "insufficient_scope"): Response {
+  const forbidden = error === "insufficient_scope";
+  const response = jsonResponse(forbidden ? 403 : 401, { error: error ?? "Authorization required." });
+  response.headers.set("Cache-Control", "no-store");
+  response.headers.set("WWW-Authenticate", buildWwwAuthenticateHeader(origin, connectorId, error && {
+    code: error, scope: forbidden ? "mcp" : undefined
+  }));
+  return response;
 }
 
 function jsonResponse(status: number, body: unknown): Response {

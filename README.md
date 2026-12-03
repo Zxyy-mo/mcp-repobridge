@@ -15,13 +15,6 @@ intentionally smaller than a general agent
 framework: it is the bridge between an LLM interface and a repository, not a
 replacement for your development environment.
 
-> [!IMPORTANT]
-> **Project status (November 2026).** ChatGPT and Codex usage quotas are set to
-> be merged in December 2026. Once they share a single pool, the main reason
-> this bridge exists — letting ChatGPT inspect a repo while Codex quota stays
-> separate — goes away, so the project's practical value under ChatGPT will be
-> limited. The repository stays available as-is.
-
 ## Why This Exists
 
 This project came from a pragmatic workflow:
@@ -151,6 +144,20 @@ runtime through a public tunnel.
 
 ## Quick Start
 
+### Option 1: Local Setup Studio UI (Recommended for First-Time Setup)
+
+Launch the strictly loopback-only (`127.0.0.1:8766`) Local Setup Studio to inspect a repository, pick a web-client preset (Gemini Web / AI Studio via independent third-party `MCP-SuperAssistant`, Gemini DevMode, or ChatGPT Remote MCP), choose a safety mode, export client configs, and monitor audit logs:
+
+```bash
+npm install && npm run build
+npm install --prefix studio && npm run build:studio
+npm run ui
+```
+
+For a step-by-step Chinese walkthrough from scratch, see [docs/14-快速上手与本地配置中心.md](docs/14-快速上手与本地配置中心.md).
+
+### Option 2: CLI
+
 Install and build:
 
 ```bash
@@ -186,8 +193,8 @@ The bridge writes generated state under:
 <project-root>/.secure-mcp/
 ```
 
-That directory contains runtime config, bearer tokens, logs, audit records, and
-optional Codex task state. It is ignored by git and blocked by the file tools.
+The workspace state directory is ignored by Git and blocked by the file tools.
+The optional Codex task queue lives in private project service state outside the workspace.
 
 ## ChatGPT Setup
 
@@ -344,11 +351,11 @@ npm run --silent bridge -- start \
   --codex-handoff true
 ```
 
-Run the worker in another terminal:
+Run the worker in another terminal using the runtime configuration path printed by the bridge.
 
 ```bash
 npm run --silent codex-worker -- \
-  --config /absolute/path/to/project/.secure-mcp/runtime.config.json
+  --config /path/printed/by/bridge/runtime.config.json
 ```
 
 Default worker command:
@@ -422,6 +429,7 @@ Useful docs:
 - [docs/13-worker-relay.md](docs/13-worker-relay.md)
 - [README.zh-CN.md](README.zh-CN.md)
 - [docs/12-中文使用指南.md](docs/12-中文使用指南.md)
+- [docs/14-快速上手与本地配置中心.md](docs/14-快速上手与本地配置中心.md)
 
 ## Status
 

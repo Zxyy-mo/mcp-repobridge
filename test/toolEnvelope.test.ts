@@ -198,4 +198,92 @@ describe("tool envelope", () => {
     });
     expect(envelope.nextAction).toEqual(envelope.error?.recovery);
   });
+
+  it("includes full serialized data in content[0].text when resultMode is text-and-structured", async () => {
+    const result = await safeToolCall(
+      "read_file",
+      async () => ({
+        path: "src/index.ts",
+        content: "export const greeting = 'hello gemini';",
+        bytesRead: 39,
+        truncated: false
+      }),
+      { resultMode: "text-and-structured" }
+    );
+    const textBlock = (result.content[0] as { type: "text"; text: string }).text;
+
+    expect(result.isError).toBe(false);
+    expect(textBlock).toContain("Read src/index.ts (39 bytes).");
+    expect(textBlock).toContain("export const greeting = 'hello gemini';");
+    expect((result.structuredContent as ToolEnvelope).data).toMatchObject({
+      path: "src/index.ts",
+      content: "export const greeting = 'hello gemini';"
+    });
+  });
+
+  it("truncates oversized text payloads cleanly in text-and-structured mode", async () => {
+    const result = await safeToolCall(
+      "read_file",
+      async () => ({
+        path: "big.txt",
+        content: "A".repeat(4000),
+        bytesRead: 4000,
+        truncated: false
+      }),
+      { resultMode: "text-and-structured", maxTextBytes: 512 }
+    );
+    const textBlock = (result.content[0] as { type: "text"; text: string }).text;
+
+    expect(Buffer.byteLength(textBlock, "utf8")).toBeLessThanOrEqual(512);
+    expect(textBlock).toContain("text payload truncated");
+  });
+
+  it.each(["summary-only", "text-and-structured"] as const)(
+    "caps structured JSON bytes in %s mode",
+    async (resultMode) => {
+      const result = await safeToolCall("read_file", async () => ({
+        path: "file.txt",
+        content: "中文".repeat(220)
+      }), { resultMode, maxStructuredBytes: 1024 });
+
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        status: "failed",
+        error: { code: "RESULT_BUDGET_EXCEEDED" }
+      });
+      expect((result.structuredContent as ToolEnvelope).data).toBeUndefined();
+      expect(Buffer.byteLength(JSON.stringify(result.structuredContent), "utf8")).toBeLessThanOrEqual(1024);
+    }
+  );
+
+  it("omits recovery and nextAction recommendations for unregistered tools", async () => {
+    const compactTools = new Set(["read_file", "exec_container", "workspace_info"]);
+    const execResult = await safeToolCall(
+      "exec_container",
+      async () => ({
+        code: 1,
+        signal: null,
+        stdout: "",
+        stderr: "Error response from daemon: container secure-mcp-sandbox is not running",
+        timedOut: false,
+        truncated: false
+      }),
+      { registeredTools: compactTools }
+    );
+    const execEnvelope = execResult.structuredContent as ToolEnvelope;
+    expect(execResult.isError).toBe(true);
+    expect(execEnvelope.error?.code).toBe("SANDBOX_NOT_RUNNING");
+    expect(execEnvelope.error?.recovery).toBeUndefined();
+    expect(execEnvelope.nextAction).toBeUndefined();
+
+    const readOnlyTools = new Set(["read_file", "sandbox_status", "workspace_info"]);
+    const statusResult = await safeToolCall(
+      "sandbox_status",
+      async () => ({ running: false, managed: false }),
+      { registeredTools: readOnlyTools }
+    );
+    const statusEnvelope = statusResult.structuredContent as ToolEnvelope;
+    expect(statusResult.isError).toBe(false);
+    expect(statusEnvelope.nextAction).toBeUndefined();
+  });
 });

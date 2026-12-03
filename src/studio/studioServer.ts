@@ -1,0 +1,1188 @@
+import { execFile } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import fs from "node:fs/promises";
+import fsSync from "node:fs";
+import http, { type IncomingMessage, type ServerResponse } from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
+import { z } from "zod";
+import {
+  DEFAULT_MCP_PORT,
+  REPO_ROOT,
+  commandExists,
+  createRelayStaticOAuthClient,
+  deleteRelayStaticOAuthClient,
+  ensureSafeStateDir,
+  getBridgeStatus,
+  getEnvTrustedRelayBaseUrl,
+  getRelayConnectorOAuthStatus,
+  inspectEnvironment,
+  readRecentAuditEntries,
+  resolveStatePaths,
+  restartBridge,
+  revokeRelayOAuthGrant,
+  rotateBridge,
+  stopBridge,
+  writePrivateFileAtomic,
+  type BridgeStartOptions,
+  type SafetyMode
+} from "../control/bridgeController.js";
+import {
+  generateClientSnippets,
+  generateMultiProjectSuperAssistantConfig,
+  superAssistantProxyCommand,
+  type MultiProjectSnippetEntry
+} from "../control/clientSnippets.js";
+import {
+  StudioProjectRegistry,
+  defaultStudioRegistryPath,
+  type StudioProjectRecord
+} from "./projectRegistry.js";
+import { secretEquals } from "../utils/secretEquals.js";
+
+const execFileAsync = promisify(execFile);
+
+export const DEFAULT_STUDIO_PORT = 8766;
+const STUDIO_COOKIE_NAME = "repobridge_studio_session";
+const MAX_STUDIO_BODY_BYTES = 256 * 1024;
+const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+export const STUDIO_LOGIN_TICKET_TTL_MS = 5 * 60 * 1000;
+const LOGIN_FAILURE_LIMIT = 5;
+const LOGIN_LOCKOUT_MS = 60 * 1000;
+
+export type StudioServerOptions = {
+  port?: number;
+  defaultProjectRoot?: string;
+  staticDir?: string;
+  bootstrapToken?: string;
+  runtimeEntry?: string;
+  trustedRelayBaseUrls?: string[];
+  registryPath?: string;
+};
+
+export type RunningStudioServer = {
+  port: number;
+  url: string;
+  authUrl: string;
+  bootstrapToken: string;
+  close(): Promise<void>;
+};
+
+const LoginSchema = z.object({
+  token: z.string().min(1).max(512)
+});
+
+const ProjectRootSchema = z.object({
+  projectRoot: z.string().min(1).max(4096),
+  includeSecrets: z.boolean().optional()
+});
+
+const BridgeStartRequestSchema = z.object({
+  projectRoot: z.string().min(1).max(4096),
+  clientPreset: z.enum(["gemini-superassistant", "gemini-devmode", "local-cli", "chatgpt"]).optional(),
+  safetyMode: z.enum(["read-only-sandbox", "read-only-strict", "sandbox-plus-handoff"]).optional(),
+  tunnel: z.enum(["none", "local", "external", "cloudflare", "worker-relay"]).default("none"),
+  port: z.number().int().min(1).max(65535).optional(),
+  publicBaseUrl: z.string().url().optional().or(z.literal("")),
+  relayBaseUrl: z.string().url().optional().or(z.literal("")),
+  relayConnectorId: z.string().max(128).optional(),
+  relayAuthMode: z.enum(["bearer", "oauth"]).optional(),
+  relayAdminToken: z.string().max(512).optional(),
+  approveRelayBaseUrl: z.boolean().optional(),
+  sessionMode: z.enum(["stateful", "auto", "stateless"]).optional(),
+  toolProfile: z.enum(["full", "compact"]).optional(),
+  toolResultMode: z.enum(["summary-only", "text-and-structured"]).optional(),
+  maxReadBytes: z.number().int().positive().max(16 * 1024 * 1024).optional(),
+  maxBatchReadBytes: z.number().int().positive().max(32 * 1024 * 1024).optional(),
+  maxOutputBytes: z.number().int().positive().max(4 * 1024 * 1024).optional(),
+  allowedOrigins: z.array(z.string().min(1)).max(50).optional(),
+  allowedHosts: z.array(z.string().min(1)).max(50).optional(),
+  execMode: z.enum(["denylist", "allowlist"]).optional(),
+  allowedCommands: z.array(z.string().min(1)).max(100).optional(),
+  extensions: z.boolean().optional(),
+  skillDirs: z.array(z.string().min(1)).max(50).optional(),
+  restartIfRunning: z.boolean().optional()
+});
+
+const RotateRequestSchema = z.object({
+  projectRoot: z.string().min(1).max(4096),
+  relayBaseUrl: z.string().url().optional().or(z.literal("")),
+  relayAdminToken: z.string().max(512).optional(),
+  approveRelayBaseUrl: z.boolean().optional()
+});
+
+const ExportSnippetSchema = z.object({
+  projectRoot: z.string().min(1).max(4096),
+  target: z.enum(["superassistant-stdio", "superassistant-http"])
+});
+
+const AddProjectSchema = z.object({
+  name: z.string().max(120).optional(),
+  projectRoot: z.string().min(1).max(4096),
+  port: z.number().int().min(1).max(65535).optional(),
+  clientPreset: z.enum(["gemini-superassistant", "gemini-devmode", "local-cli", "chatgpt"]).optional(),
+  safetyMode: z.enum(["read-only-sandbox", "read-only-strict", "sandbox-plus-handoff"]).optional(),
+  tunnel: z.enum(["none", "local", "external", "cloudflare", "worker-relay"]).optional(),
+  publicBaseUrl: z.string().url().optional().or(z.literal("")),
+  relayBaseUrl: z.string().url().optional().or(z.literal("")),
+  relayConnectorId: z.string().max(128).optional(),
+  relayAuthMode: z.enum(["bearer", "oauth"]).optional(),
+  relayAdminToken: z.string().max(512).optional(),
+  approveRelayBaseUrl: z.boolean().optional(),
+  toolProfile: z.enum(["full", "compact"]).optional(),
+  toolResultMode: z.enum(["summary-only", "text-and-structured"]).optional(),
+  sessionMode: z.enum(["stateful", "auto", "stateless"]).optional(),
+  maxReadBytes: z.number().int().positive().max(16 * 1024 * 1024).optional(),
+  maxBatchReadBytes: z.number().int().positive().max(32 * 1024 * 1024).optional(),
+  maxOutputBytes: z.number().int().positive().max(4 * 1024 * 1024).optional(),
+  allowedOrigins: z.array(z.string().min(1)).max(50).optional(),
+  autoStart: z.boolean().optional()
+});
+
+const UpdateProjectSchema = z.object({
+  name: z.string().min(1).max(120).optional(),
+  port: z.number().int().min(1).max(65535).optional(),
+  clientPreset: z.enum(["gemini-superassistant", "gemini-devmode", "local-cli", "chatgpt"]).optional(),
+  safetyMode: z.enum(["read-only-sandbox", "read-only-strict", "sandbox-plus-handoff"]).optional(),
+  tunnel: z.enum(["none", "local", "external", "cloudflare", "worker-relay"]).optional(),
+  publicBaseUrl: z.string().url().optional().or(z.literal("")),
+  relayBaseUrl: z.string().url().optional().or(z.literal("")),
+  relayConnectorId: z.string().max(128).optional(),
+  relayAuthMode: z.enum(["bearer", "oauth"]).optional(),
+  toolProfile: z.enum(["full", "compact"]).optional(),
+  toolResultMode: z.enum(["summary-only", "text-and-structured"]).optional(),
+  sessionMode: z.enum(["stateful", "auto", "stateless"]).optional(),
+  maxReadBytes: z.number().int().positive().max(16 * 1024 * 1024).optional(),
+  maxBatchReadBytes: z.number().int().positive().max(32 * 1024 * 1024).optional(),
+  maxOutputBytes: z.number().int().positive().max(4 * 1024 * 1024).optional(),
+  allowedOrigins: z.array(z.string().min(1)).max(50).optional()
+});
+
+const MultiExportSchema = z.object({
+  projectIds: z.array(z.string().min(1)).max(50).optional(),
+  includeSecrets: z.boolean().optional(),
+  previewOnly: z.boolean().optional()
+});
+
+const RelayOAuthAdminRequestSchema = z.object({
+  projectRoot: z.string().min(1).max(4096),
+  relayBaseUrl: z.string().url().optional().or(z.literal("")),
+  relayConnectorId: z.string().max(128).optional(),
+  relayAdminToken: z.string().max(512).optional(),
+  approveRelayBaseUrl: z.boolean().optional()
+});
+
+const RelayStaticOAuthClientRequestSchema = RelayOAuthAdminRequestSchema.extend({
+  clientName: z.string().max(120).optional(),
+  allowVertexRedirect: z.boolean().optional()
+});
+
+const RelayOAuthRevokeRequestSchema = RelayOAuthAdminRequestSchema.extend({
+  grantId: z.string().max(128).optional()
+});
+
+const CONTENT_TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".ico": "image/x-icon",
+  ".json": "application/json; charset=utf-8",
+  ".woff2": "font/woff2"
+};
+
+export async function startStudioServer(options: StudioServerOptions = {}): Promise<RunningStudioServer> {
+  const requestedPort = options.port ?? DEFAULT_STUDIO_PORT;
+  const defaultProjectRoot = path.resolve(options.defaultProjectRoot ?? process.cwd());
+  const staticDir = path.resolve(options.staticDir ?? path.join(REPO_ROOT, "studio", "dist"));
+  const bootstrapToken = options.bootstrapToken ?? randomBytes(32).toString("base64url");
+  const loginTicket = randomBytes(32).toString("base64url");
+  let ticketExpiresAt = 0;
+  let ephemeralTestRegistryDir: string | undefined;
+  let resolvedRegistryPath = options.registryPath;
+  if (!resolvedRegistryPath) {
+    if (process.env.VITEST) {
+      ephemeralTestRegistryDir = path.join(
+        os.tmpdir(),
+        `mcp-repobridge-studio-reg-${randomBytes(8).toString("hex")}`
+      );
+      resolvedRegistryPath = path.join(ephemeralTestRegistryDir, "studio-projects.json");
+    } else {
+      resolvedRegistryPath = defaultStudioRegistryPath();
+    }
+  }
+  const registry = new StudioProjectRegistry(resolvedRegistryPath);
+
+  const sessions = new Map<string, number>();
+  let failedLoginCount = 0;
+  let loginLockedUntil = 0;
+  let boundPort = requestedPort;
+
+  function attemptLogin(res: ServerResponse, validate: () => boolean, invalidStatus: number, invalidMessage: string): boolean {
+    const now = Date.now();
+    if (loginLockedUntil > now) {
+      const retryAfterSeconds = Math.ceil((loginLockedUntil - now) / 1000);
+      res.setHeader("Retry-After", String(retryAfterSeconds));
+      sendJson(res, 429, { error: `Too many failed attempts. Retry in ${retryAfterSeconds}s.` });
+      return false;
+    }
+    if (loginLockedUntil) {
+      failedLoginCount = 0;
+      loginLockedUntil = 0;
+    }
+    if (!validate()) {
+      if (++failedLoginCount >= LOGIN_FAILURE_LIMIT) {
+        loginLockedUntil = now + LOGIN_LOCKOUT_MS;
+      }
+      sendJson(res, invalidStatus, { error: invalidMessage });
+      return false;
+    }
+    failedLoginCount = 0;
+    return true;
+  }
+
+  const httpServer = http.createServer(async (req, res) => {
+    try {
+      applyBaseSecurityHeaders(res);
+      if (!validateLoopbackHost(req, boundPort)) {
+        sendJson(res, 403, { error: "Forbidden host. Local Setup Studio accepts only 127.0.0.1 or localhost." });
+        return;
+      }
+
+      const method = req.method ?? "GET";
+      const parsedUrl = new URL(req.url ?? "/", `http://127.0.0.1:${boundPort}`);
+      const pathname = parsedUrl.pathname;
+
+      if (pathname === "/auth" && method === "GET") {
+        res.setHeader("Cache-Control", "no-store");
+        const providedTicket = parsedUrl.searchParams.get("ticket") ?? "";
+        const accepted = attemptLogin(
+          res,
+          () => ticketExpiresAt > Date.now() && secretEquals(providedTicket, loginTicket),
+          403,
+          "Studio sign-in link is invalid or expired. Sign in with your local access token."
+        );
+        if (!accepted) return;
+        ticketExpiresAt = 0;
+        const sessionCookieValue = createSession(sessions);
+        res.writeHead(302, {
+          Location: "/",
+          "Set-Cookie": buildSessionCookie(sessionCookieValue, SESSION_TTL_MS),
+          "Cache-Control": "no-store"
+        });
+        res.end();
+        return;
+      }
+
+      if (pathname.startsWith("/api/")) {
+        await handleApiRequest({
+          req,
+          res,
+          method,
+          pathname,
+          parsedUrl,
+          boundPort,
+          defaultProjectRoot,
+          bootstrapToken,
+          runtimeEntry: options.runtimeEntry,
+          trustedRelayBaseUrls: options.trustedRelayBaseUrls,
+          registry,
+          sessions,
+          attemptLogin
+        });
+        return;
+      }
+
+      if (method !== "GET" && method !== "HEAD") {
+        sendJson(res, 405, { error: "Method not allowed." });
+        return;
+      }
+
+      await serveStaticAsset(res, staticDir, pathname, method === "HEAD");
+    } catch (error) {
+      if (!res.headersSent) {
+        const message = error instanceof Error ? error.message : String(error);
+        const status = error instanceof StudioHttpError ? error.statusCode : 500;
+        sendJson(res, status, { error: message });
+      } else {
+        res.end();
+      }
+    }
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    httpServer.once("error", reject);
+    httpServer.listen(requestedPort, "127.0.0.1", () => {
+      httpServer.off("error", reject);
+      resolve();
+    });
+  });
+
+  const address = httpServer.address();
+  if (!address || typeof address === "string") {
+    throw new Error("Studio HTTP server did not expose a TCP port");
+  }
+  boundPort = address.port;
+
+  const url = `http://127.0.0.1:${boundPort}`;
+  ticketExpiresAt = Date.now() + STUDIO_LOGIN_TICKET_TTL_MS;
+  const authUrl = `${url}/auth?ticket=${encodeURIComponent(loginTicket)}`;
+
+  return {
+    port: boundPort,
+    url,
+    authUrl,
+    bootstrapToken,
+    close: async () => {
+      sessions.clear();
+      await new Promise<void>((resolve, reject) => {
+        httpServer.close((error) => {
+          if (error) reject(error);
+          else resolve();
+        });
+      });
+      if (ephemeralTestRegistryDir) {
+        await fs.rm(ephemeralTestRegistryDir, { recursive: true, force: true }).catch(() => undefined);
+      }
+    }
+  };
+}
+
+class StudioHttpError extends Error {
+  constructor(public readonly statusCode: number, message: string) {
+    super(message);
+  }
+}
+
+function safetyModePolicyOverrides(
+  safetyMode: SafetyMode | undefined
+): Pick<BridgeStartOptions, "allowExec" | "codexHandoff" | "hostMcpEnabled"> {
+  if (safetyMode === "read-only-strict") {
+    return { allowExec: false, codexHandoff: false, hostMcpEnabled: false };
+  }
+  if (safetyMode === "read-only-sandbox") {
+    return { allowExec: true, codexHandoff: false };
+  }
+  if (safetyMode === "sandbox-plus-handoff") {
+    return { allowExec: true, codexHandoff: true };
+  }
+  return {};
+}
+
+async function handleApiRequest(context: {
+  req: IncomingMessage;
+  res: ServerResponse;
+  method: string;
+  pathname: string;
+  parsedUrl: URL;
+  boundPort: number;
+  defaultProjectRoot: string;
+  bootstrapToken: string;
+  runtimeEntry?: string;
+  trustedRelayBaseUrls?: string[];
+  registry: StudioProjectRegistry;
+  sessions: Map<string, number>;
+  attemptLogin: (res: ServerResponse, validate: () => boolean, invalidStatus: number, invalidMessage: string) => boolean;
+}): Promise<void> {
+  const {
+    req,
+    res,
+    method,
+    pathname,
+    parsedUrl,
+    boundPort,
+    defaultProjectRoot,
+    bootstrapToken,
+    runtimeEntry,
+    trustedRelayBaseUrls,
+    registry,
+    sessions
+  } = context;
+  const envTrustedRelayBaseUrl = getEnvTrustedRelayBaseUrl();
+  const configuredTrustedRelayUrls = [
+    ...(envTrustedRelayBaseUrl ? [envTrustedRelayBaseUrl] : []),
+    ...(trustedRelayBaseUrls ?? [])
+  ];
+
+  res.setHeader("Cache-Control", "no-store");
+
+  if (method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
+    if (!validateCsrfGuards(req, boundPort)) {
+      sendJson(res, 403, { error: "Cross-origin or missing anti-CSRF header rejected." });
+      return;
+    }
+  }
+
+  if (pathname === "/api/session" && method === "GET") {
+    const authenticated = isAuthorized(req, sessions, bootstrapToken);
+    sendJson(res, 200, {
+      authenticated,
+      defaultProjectRoot,
+      version: "0.2.0",
+      studioPort: boundPort,
+      mcpDefaultPort: DEFAULT_MCP_PORT,
+      ...(authenticated && configuredTrustedRelayUrls[0]
+        ? { trustedRelayBaseUrl: configuredTrustedRelayUrls[0] }
+        : {})
+    });
+    return;
+  }
+
+  if (pathname === "/api/session/login" && method === "POST") {
+    const body = LoginSchema.safeParse(await readJsonBody(req));
+    const accepted = context.attemptLogin(
+      res,
+      () => body.success && secretEquals(body.data.token.trim(), bootstrapToken),
+      401,
+      "Invalid Studio access token."
+    );
+    if (!accepted) return;
+    const sessionToken = createSession(sessions);
+    res.setHeader("Set-Cookie", buildSessionCookie(sessionToken, SESSION_TTL_MS));
+    sendJson(res, 200, { authenticated: true });
+    return;
+  }
+
+  if (pathname === "/api/session/logout" && method === "POST") {
+    const cookieToken = readCookie(req, STUDIO_COOKIE_NAME);
+    if (cookieToken) {
+      sessions.delete(sha256Hex(cookieToken));
+    }
+    res.setHeader("Set-Cookie", buildClearSessionCookie());
+    sendJson(res, 200, { authenticated: false });
+    return;
+  }
+
+  if (!isAuthorized(req, sessions, bootstrapToken)) {
+    sendJson(res, 401, { error: "Unauthorized. Open the printed Studio link or sign in with your local access token." });
+    return;
+  }
+
+  if (pathname === "/api/environment/inspect" && method === "POST") {
+    const body = ProjectRootSchema.parse(await readJsonBody(req));
+    const inspection = await inspectEnvironment(body.projectRoot, { includeSecret: true });
+    const snippets = generateClientSnippets(inspection.status, {
+      projectRoot: inspection.projectRoot,
+      maskSecret: !body.includeSecrets
+    });
+    sendJson(res, 200, {
+      inspection: {
+        ...inspection,
+        status: statusForClient(inspection.status, Boolean(body.includeSecrets))
+      },
+      snippets
+    });
+    return;
+  }
+
+  if (pathname === "/api/bridge/status" && method === "GET") {
+    const projectRoot = parsedUrl.searchParams.get("projectRoot") || defaultProjectRoot;
+    const includeSecrets = parsedUrl.searchParams.get("includeSecrets") === "1";
+    const fullStatus = await getBridgeStatus({ projectRoot, includeSecret: true });
+    const snippets = generateClientSnippets(fullStatus, {
+      projectRoot,
+      maskSecret: !includeSecrets
+    });
+    sendJson(res, 200, {
+      status: statusForClient(fullStatus, includeSecrets),
+      snippets
+    });
+    return;
+  }
+
+  if (pathname === "/api/bridge/start" && method === "POST") {
+    const parsed = BridgeStartRequestSchema.parse(await readJsonBody(req));
+    const safetyOverrides = safetyModePolicyOverrides(parsed.safetyMode);
+    const approvedRelayUrls = [
+      ...configuredTrustedRelayUrls,
+      ...(parsed.approveRelayBaseUrl && parsed.relayBaseUrl ? [parsed.relayBaseUrl] : [])
+    ];
+    const startOptions: BridgeStartOptions = {
+      projectRoot: parsed.projectRoot,
+      runtime: runtimeEntry,
+      clientPreset: parsed.clientPreset,
+      safetyMode: parsed.safetyMode,
+      ...safetyOverrides,
+      tunnel: parsed.tunnel,
+      port: parsed.port,
+      publicBaseUrl: parsed.publicBaseUrl || undefined,
+      relayBaseUrl: parsed.relayBaseUrl || undefined,
+      relayConnectorId: parsed.relayConnectorId?.trim() || undefined,
+      relayAuthMode: parsed.relayAuthMode,
+      relayAdminToken: parsed.relayAdminToken?.trim() || undefined,
+      trustedRelayBaseUrls: approvedRelayUrls,
+      allowInheritedRelayAdminToken: false,
+      sessionMode: parsed.sessionMode,
+      toolProfile: parsed.toolProfile,
+      toolResultMode: parsed.toolResultMode,
+      maxReadBytes: parsed.maxReadBytes,
+      maxBatchReadBytes: parsed.maxBatchReadBytes,
+      maxOutputBytes: parsed.maxOutputBytes,
+      allowedOrigins: parsed.allowedOrigins,
+      allowedHosts: parsed.allowedHosts,
+      execMode: parsed.execMode,
+      allowedCommands: parsed.allowedCommands,
+      extensions: parsed.extensions,
+      skillDirs: parsed.skillDirs,
+      restartIfRunning: parsed.restartIfRunning,
+      preserveBaseConfig: true
+    };
+    await restartBridge(startOptions);
+    const fullStatus = await getBridgeStatus({ projectRoot: parsed.projectRoot, includeSecret: true });
+    const snippets = generateClientSnippets(fullStatus, {
+      projectRoot: parsed.projectRoot,
+      maskSecret: false
+    });
+    await registry
+      .upsertByRoot(
+        {
+          projectRoot: parsed.projectRoot,
+          port: fullStatus.configSummary?.port ?? parsed.port,
+          clientPreset: parsed.clientPreset,
+          safetyMode: parsed.safetyMode,
+          tunnel: parsed.tunnel,
+          publicBaseUrl: parsed.publicBaseUrl || undefined,
+          relayBaseUrl: parsed.relayBaseUrl || undefined,
+          relayConnectorId: fullStatus.relayConnectorId ?? (parsed.relayConnectorId?.trim() || undefined),
+          relayAuthMode: fullStatus.relayAuthMode ?? parsed.relayAuthMode,
+          toolProfile: fullStatus.configSummary?.toolProfile ?? parsed.toolProfile,
+          toolResultMode: fullStatus.configSummary?.toolResultMode ?? parsed.toolResultMode,
+          sessionMode: fullStatus.configSummary?.sessionMode ?? parsed.sessionMode,
+          maxReadBytes: fullStatus.configSummary?.maxReadBytes ?? parsed.maxReadBytes,
+          maxBatchReadBytes: fullStatus.configSummary?.maxBatchReadBytes ?? parsed.maxBatchReadBytes,
+          maxOutputBytes: fullStatus.configSummary?.maxOutputBytes ?? parsed.maxOutputBytes,
+          allowedOrigins: fullStatus.configSummary?.allowedOrigins ?? parsed.allowedOrigins
+        },
+        boundPort
+      )
+      .catch(() => undefined);
+    sendJson(res, 200, {
+      status: statusForClient(fullStatus, true),
+      snippets
+    });
+    return;
+  }
+
+  if (pathname === "/api/bridge/stop" && method === "POST") {
+    const body = ProjectRootSchema.parse(await readJsonBody(req));
+    const result = await stopBridge({ projectRoot: body.projectRoot });
+    const fullStatus = await getBridgeStatus({ projectRoot: body.projectRoot, includeSecret: true });
+    const snippets = generateClientSnippets(fullStatus, {
+      projectRoot: body.projectRoot,
+      maskSecret: true
+    });
+    sendJson(res, 200, {
+      stopped: result.stopped,
+      status: omitSecret(fullStatus),
+      snippets
+    });
+    return;
+  }
+
+  if (pathname === "/api/bridge/rotate" && method === "POST") {
+    const body = RotateRequestSchema.parse(await readJsonBody(req));
+    const approvedRelayUrls = [
+      ...configuredTrustedRelayUrls,
+      ...(body.approveRelayBaseUrl && body.relayBaseUrl ? [body.relayBaseUrl] : [])
+    ];
+    await rotateBridge({
+      projectRoot: body.projectRoot,
+      runtime: runtimeEntry,
+      relayBaseUrl: body.relayBaseUrl || undefined,
+      relayAdminToken: body.relayAdminToken?.trim() || undefined,
+      trustedRelayBaseUrls: approvedRelayUrls,
+      allowInheritedRelayAdminToken: false
+    });
+    const fullStatus = await getBridgeStatus({ projectRoot: body.projectRoot, includeSecret: true });
+    const snippets = generateClientSnippets(fullStatus, {
+      projectRoot: body.projectRoot,
+      maskSecret: false
+    });
+    sendJson(res, 200, {
+      status: statusForClient(fullStatus, true),
+      snippets
+    });
+    return;
+  }
+
+  if (pathname === "/api/relay/oauth/status" && method === "POST") {
+    const body = RelayOAuthAdminRequestSchema.parse(await readJsonBody(req));
+    const approvedRelayUrls = [
+      ...configuredTrustedRelayUrls,
+      ...(body.approveRelayBaseUrl && body.relayBaseUrl ? [body.relayBaseUrl] : [])
+    ];
+    const oauthStatus = await getRelayConnectorOAuthStatus({
+      projectRoot: body.projectRoot,
+      relayBaseUrl: body.relayBaseUrl || undefined,
+      relayConnectorId: body.relayConnectorId?.trim() || undefined,
+      relayAdminToken: body.relayAdminToken?.trim() || undefined,
+      trustedRelayBaseUrls: approvedRelayUrls,
+      allowInheritedRelayAdminToken: false
+    });
+    sendJson(res, 200, { oauthStatus });
+    return;
+  }
+
+  if (pathname === "/api/relay/oauth/static-client" && method === "POST") {
+    const body = RelayStaticOAuthClientRequestSchema.parse(await readJsonBody(req));
+    const approvedRelayUrls = [
+      ...configuredTrustedRelayUrls,
+      ...(body.approveRelayBaseUrl && body.relayBaseUrl ? [body.relayBaseUrl] : [])
+    ];
+    const client = await createRelayStaticOAuthClient({
+      projectRoot: body.projectRoot,
+      relayBaseUrl: body.relayBaseUrl || undefined,
+      relayConnectorId: body.relayConnectorId?.trim() || undefined,
+      relayAdminToken: body.relayAdminToken?.trim() || undefined,
+      trustedRelayBaseUrls: approvedRelayUrls,
+      allowInheritedRelayAdminToken: false,
+      clientName: body.clientName,
+      allowVertexRedirect: body.allowVertexRedirect
+    });
+    res.setHeader("Cache-Control", "no-store");
+    sendJson(res, 201, { client });
+    return;
+  }
+
+  if (pathname === "/api/relay/oauth/static-client/delete" && method === "POST") {
+    const body = RelayOAuthAdminRequestSchema.parse(await readJsonBody(req));
+    const approvedRelayUrls = [
+      ...configuredTrustedRelayUrls,
+      ...(body.approveRelayBaseUrl && body.relayBaseUrl ? [body.relayBaseUrl] : [])
+    ];
+    await deleteRelayStaticOAuthClient({
+      projectRoot: body.projectRoot,
+      relayBaseUrl: body.relayBaseUrl || undefined,
+      relayConnectorId: body.relayConnectorId?.trim() || undefined,
+      relayAdminToken: body.relayAdminToken?.trim() || undefined,
+      trustedRelayBaseUrls: approvedRelayUrls,
+      allowInheritedRelayAdminToken: false
+    });
+    sendJson(res, 200, { ok: true });
+    return;
+  }
+
+  if (pathname === "/api/relay/oauth/revoke" && method === "POST") {
+    const body = RelayOAuthRevokeRequestSchema.parse(await readJsonBody(req));
+    const approvedRelayUrls = [
+      ...configuredTrustedRelayUrls,
+      ...(body.approveRelayBaseUrl && body.relayBaseUrl ? [body.relayBaseUrl] : [])
+    ];
+    await revokeRelayOAuthGrant({
+      projectRoot: body.projectRoot,
+      relayBaseUrl: body.relayBaseUrl || undefined,
+      relayConnectorId: body.relayConnectorId?.trim() || undefined,
+      relayAdminToken: body.relayAdminToken?.trim() || undefined,
+      trustedRelayBaseUrls: approvedRelayUrls,
+      allowInheritedRelayAdminToken: false,
+      grantId: body.grantId
+    });
+    sendJson(res, 200, { ok: true });
+    return;
+  }
+
+  if (pathname === "/api/audit/tail" && method === "GET") {
+    const projectRoot = parsedUrl.searchParams.get("projectRoot") || defaultProjectRoot;
+    const rawLimit = Number(parsedUrl.searchParams.get("limit") ?? "150");
+    const limit = Number.isFinite(rawLimit) ? rawLimit : 150;
+    const entries = await readRecentAuditEntries(projectRoot, limit);
+    let allowed = 0;
+    let denied = 0;
+    let durationTotal = 0;
+    let durationCount = 0;
+    for (const entry of entries) {
+      if (entry.action === "allow") allowed += 1;
+      else denied += 1;
+      if (typeof entry.durationMs === "number") {
+        durationTotal += entry.durationMs;
+        durationCount += 1;
+      }
+    }
+    sendJson(res, 200, {
+      entries,
+      stats: {
+        total: entries.length,
+        allowed,
+        denied,
+        avgDurationMs: durationCount > 0 ? Math.round(durationTotal / durationCount) : undefined
+      }
+    });
+    return;
+  }
+
+  if (pathname === "/api/projects" && method === "GET") {
+    const records = await registry.listOrSeed(defaultProjectRoot, boundPort);
+    const enriched = await Promise.all(
+      records.map(async (record) => enrichProjectRecord(record))
+    );
+    const suggestedNextPort = await registry.suggestNextPort(boundPort);
+    sendJson(res, 200, {
+      projects: enriched,
+      suggestedNextPort,
+      nativeFolderPickerSupported: isNativeFolderPickerSupported()
+    });
+    return;
+  }
+
+  if (pathname === "/api/projects" && method === "POST") {
+    const body = AddProjectSchema.parse(await readJsonBody(req));
+    const added = await registry.add(
+      {
+        name: body.name,
+        projectRoot: body.projectRoot,
+        port: body.port,
+        clientPreset: body.clientPreset,
+        safetyMode: body.safetyMode,
+        tunnel: body.tunnel,
+        publicBaseUrl: body.publicBaseUrl || undefined,
+        relayBaseUrl: body.relayBaseUrl || undefined,
+        relayConnectorId: body.relayConnectorId?.trim() || undefined,
+        relayAuthMode: body.relayAuthMode,
+        toolProfile: body.toolProfile,
+        toolResultMode: body.toolResultMode,
+        sessionMode: body.sessionMode,
+        maxReadBytes: body.maxReadBytes,
+        maxBatchReadBytes: body.maxBatchReadBytes,
+        maxOutputBytes: body.maxOutputBytes,
+        allowedOrigins: body.allowedOrigins
+      },
+      boundPort
+    );
+
+    if (body.autoStart) {
+      const safetyOverrides = safetyModePolicyOverrides(added.safetyMode);
+      const approvedRelayUrls = [
+        ...configuredTrustedRelayUrls,
+        ...(body.approveRelayBaseUrl && added.relayBaseUrl ? [added.relayBaseUrl] : [])
+      ];
+      try {
+        await restartBridge({
+          projectRoot: added.projectRoot,
+          runtime: runtimeEntry,
+          clientPreset: added.clientPreset,
+          safetyMode: added.safetyMode,
+          ...safetyOverrides,
+          tunnel: added.tunnel,
+          port: added.port,
+          publicBaseUrl: added.publicBaseUrl,
+          relayBaseUrl: added.relayBaseUrl,
+          relayConnectorId: added.relayConnectorId,
+          relayAuthMode: added.relayAuthMode,
+          relayAdminToken: body.relayAdminToken?.trim() || undefined,
+          trustedRelayBaseUrls: approvedRelayUrls,
+          allowInheritedRelayAdminToken: false,
+          sessionMode: added.sessionMode,
+          toolProfile: added.toolProfile,
+          toolResultMode: added.toolResultMode,
+          maxReadBytes: added.maxReadBytes,
+          maxBatchReadBytes: added.maxBatchReadBytes,
+          maxOutputBytes: added.maxOutputBytes,
+          allowedOrigins: added.allowedOrigins,
+          restartIfRunning: true,
+          preserveBaseConfig: true
+        });
+      } catch (error) {
+        // Roll back newly added entry if autoStart fails so retrying in the wizard
+        // does not collide with a half-created duplicate project record.
+        await registry.remove(added.id).catch(() => undefined);
+        throw error;
+      }
+    }
+
+    const enriched = await enrichProjectRecord(added);
+    const fullStatus = await getBridgeStatus({ projectRoot: added.projectRoot, includeSecret: true });
+    const snippets = generateClientSnippets(fullStatus, {
+      projectRoot: added.projectRoot,
+      maskSecret: !body.autoStart
+    });
+    sendJson(res, 201, {
+      project: enriched,
+      status: statusForClient(fullStatus, Boolean(body.autoStart)),
+      snippets
+    });
+    return;
+  }
+
+  const projectIdMatch = /^\/api\/projects\/([A-Za-z0-9_-]+)$/.exec(pathname);
+  if (projectIdMatch && method === "PATCH") {
+    const projectId = projectIdMatch[1];
+    const body = UpdateProjectSchema.parse(await readJsonBody(req));
+    const updated = await registry.update(
+      projectId,
+      {
+        name: body.name,
+        port: body.port,
+        clientPreset: body.clientPreset,
+        safetyMode: body.safetyMode,
+        tunnel: body.tunnel,
+        publicBaseUrl: body.publicBaseUrl,
+        relayBaseUrl: body.relayBaseUrl,
+        relayConnectorId: body.relayConnectorId,
+        relayAuthMode: body.relayAuthMode,
+        toolProfile: body.toolProfile,
+        toolResultMode: body.toolResultMode,
+        sessionMode: body.sessionMode,
+        maxReadBytes: body.maxReadBytes,
+        maxBatchReadBytes: body.maxBatchReadBytes,
+        maxOutputBytes: body.maxOutputBytes,
+        allowedOrigins: body.allowedOrigins
+      },
+      boundPort
+    );
+    sendJson(res, 200, { project: await enrichProjectRecord(updated) });
+    return;
+  }
+
+  if (projectIdMatch && method === "DELETE") {
+    const projectId = projectIdMatch[1];
+    const stopIfRunning = parsedUrl.searchParams.get("stopIfRunning") !== "0";
+    const existing = await registry.findById(projectId);
+    if (!existing) {
+      throw new StudioHttpError(404, `未找到项目（id: ${projectId}）。`);
+    }
+    if (stopIfRunning) {
+      const currentStatus = await getBridgeStatus({ projectRoot: existing.projectRoot });
+      if (currentStatus.running) {
+        await stopBridge({ projectRoot: existing.projectRoot }).catch(() => undefined);
+      }
+    }
+    const removed = await registry.remove(projectId);
+    sendJson(res, 200, { removed });
+    return;
+  }
+
+  if (pathname === "/api/fs/pick-directory" && method === "POST") {
+    const picked = await pickDirectoryNatively();
+    sendJson(res, 200, picked);
+    return;
+  }
+
+  if (pathname === "/api/snippets/export" && method === "POST") {
+    const body = ExportSnippetSchema.parse(await readJsonBody(req));
+    const { projectRoot, stateDir } = resolveStatePaths({ projectRoot: body.projectRoot });
+    const stat = await fs.stat(projectRoot).catch(() => undefined);
+    if (!stat?.isDirectory()) {
+      throw new StudioHttpError(400, `Project root is not a valid directory: ${projectRoot}`);
+    }
+    const fullStatus = await getBridgeStatus({ projectRoot, includeSecret: true });
+    if (body.target === "superassistant-stdio" && !fullStatus.configPath) {
+      throw new StudioHttpError(
+        400,
+        "尚未生成受信任的 runtime.config.json。请先点击「启动服务」初始化项目后，再导出 stdio 配置。"
+      );
+    }
+    if (
+      body.target === "superassistant-http" &&
+      (fullStatus.configSummary?.authMode === "relay-jwt" || fullStatus.relayAuthMode === "oauth")
+    ) {
+      throw new StudioHttpError(
+        400,
+        "当前项目处于 Cloudflare Worker Relay OAuth 2.1 模式，不支持静态 Bearer 的 SuperAssistant HTTP 配置。请直接使用 Gemini DevMode 接入，或切回 Bearer / 仅本机模式。"
+      );
+    }
+    const snippets = generateClientSnippets(fullStatus, { projectRoot, maskSecret: false });
+    const content = body.target === "superassistant-stdio"
+      ? snippets.superAssistantStdioConfig
+      : snippets.superAssistantHttpConfig;
+    const realStateDir = await ensureSafeStateDir(projectRoot, stateDir);
+    const filePath = await writePrivateFileAtomic(realStateDir, "mcp-superassistant.config.json", `${content}\n`);
+    const proxyCommand = superAssistantProxyCommand(filePath);
+    sendJson(res, 200, { filePath, proxyCommand });
+    return;
+  }
+
+  if (pathname === "/api/snippets/export-multi" && method === "POST") {
+    const body = MultiExportSchema.parse(await readJsonBody(req));
+    const allProjects = await registry.listOrSeed(defaultProjectRoot, boundPort);
+    const filterSet = body.projectIds && body.projectIds.length > 0 ? new Set(body.projectIds) : undefined;
+    const entries: MultiProjectSnippetEntry[] = [];
+    for (const proj of allProjects) {
+      if (filterSet && !filterSet.has(proj.id)) continue;
+      const status = await getBridgeStatus({ projectRoot: proj.projectRoot, includeSecret: true });
+      if (!status.running || !status.token) continue;
+      if (status.configSummary?.authMode === "relay-jwt" || status.relayAuthMode === "oauth") continue;
+      entries.push({
+        name: proj.name,
+        endpointUrl: status.localMcpUrl ?? `http://127.0.0.1:${proj.port}/mcp`,
+        token: status.token
+      });
+    }
+    if (entries.length === 0) {
+      throw new StudioHttpError(
+        400,
+        "当前没有可导出的静态 Bearer 运行中项目（OAuth 2.1 Relay 项目不适用 SuperAssistant 联合配置）。"
+      );
+    }
+    const { configJson, serverNames } = generateMultiProjectSuperAssistantConfig(entries, { maskSecret: false });
+    const { configJson: previewJson } = generateMultiProjectSuperAssistantConfig(entries, {
+      maskSecret: !body.includeSecrets
+    });
+    const registryDir = await registry.ensureRegistryDir();
+    const filePath = body.previewOnly
+      ? path.join(registryDir, "mcp-superassistant.multi.json")
+      : await writePrivateFileAtomic(registryDir, "mcp-superassistant.multi.json", `${configJson}\n`);
+    const proxyCommand = superAssistantProxyCommand(filePath);
+    sendJson(res, 200, {
+      filePath,
+      proxyCommand,
+      serverNames,
+      serverCount: serverNames.length,
+      configPreview: previewJson
+    });
+    return;
+  }
+
+  sendJson(res, 404, { error: "API route not found." });
+}
+
+async function enrichProjectRecord(record: StudioProjectRecord) {
+  const [status, recentAudit] = await Promise.all([
+    getBridgeStatus({ projectRoot: record.projectRoot, includeSecret: false }),
+    readRecentAuditEntries(record.projectRoot, 100).catch(() => [])
+  ]);
+  let allowed = 0;
+  let denied = 0;
+  for (const item of recentAudit) {
+    if (item.action === "allow") allowed += 1;
+    else denied += 1;
+  }
+  const activePort = status.configSummary?.port ?? record.port;
+  return {
+    ...record,
+    port: activePort,
+    status,
+    auditSummary: {
+      total: recentAudit.length,
+      allowed,
+      denied
+    }
+  };
+}
+
+function isNativeFolderPickerSupported(): boolean {
+  if (process.platform === "darwin") return true;
+  if (process.platform === "linux") return commandExists("zenity");
+  return false;
+}
+
+async function pickDirectoryNatively(): Promise<{ supported: boolean; path?: string; cancelled?: boolean }> {
+  try {
+    if (process.platform === "darwin") {
+      const { stdout } = await execFileAsync(
+        "osascript",
+        ["-e", 'POSIX path of (choose folder with prompt "选择要桥接的本地项目文件夹")'],
+        { timeout: 120000 }
+      );
+      const selected = stdout.trim().replace(/\/+$/, "") || "/";
+      return { supported: true, path: selected };
+    }
+    if (process.platform === "linux" && commandExists("zenity")) {
+      const { stdout } = await execFileAsync(
+        "zenity",
+        ["--file-selection", "--directory", "--title=选择要桥接的本地项目文件夹"],
+        { timeout: 120000 }
+      );
+      const selected = stdout.trim();
+      return selected ? { supported: true, path: selected } : { supported: true, cancelled: true };
+    }
+    return { supported: false };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (/User canceled|-128|code 1\b/i.test(message)) {
+      return { supported: true, cancelled: true };
+    }
+    return { supported: false };
+  }
+}
+
+async function serveStaticAsset(
+  res: ServerResponse,
+  staticDir: string,
+  pathname: string,
+  headOnly: boolean
+): Promise<void> {
+  if (!fsSync.existsSync(path.join(staticDir, "index.html"))) {
+    sendJson(res, 503, {
+      error: "Local Setup Studio UI is not built yet. Run `npm run build:studio` and reload."
+    });
+    return;
+  }
+
+  const normalizedPath = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
+  const candidate = path.resolve(staticDir, normalizedPath);
+  const safePrefix = staticDir.endsWith(path.sep) ? staticDir : `${staticDir}${path.sep}`;
+  let targetPath = candidate;
+
+  if (!candidate.startsWith(safePrefix) && candidate !== staticDir) {
+    sendJson(res, 403, { error: "Forbidden path." });
+    return;
+  }
+
+  const stat = await fs.stat(targetPath).catch(() => undefined);
+  if (!stat || !stat.isFile()) {
+    targetPath = path.join(staticDir, "index.html");
+  }
+
+  const ext = path.extname(targetPath).toLowerCase();
+  const contentType = CONTENT_TYPES[ext] ?? "application/octet-stream";
+  const cacheControl = targetPath.includes(`${path.sep}assets${path.sep}`)
+    ? "public, max-age=31536000, immutable"
+    : "no-store";
+
+  const data = await fs.readFile(targetPath);
+  res.writeHead(200, {
+    "Content-Type": contentType,
+    "Content-Length": String(data.byteLength),
+    "Cache-Control": cacheControl
+  });
+  if (headOnly) {
+    res.end();
+  } else {
+    res.end(data);
+  }
+}
+
+function applyBaseSecurityHeaders(res: ServerResponse): void {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Referrer-Policy", "no-referrer");
+  res.setHeader(
+    "Content-Security-Policy",
+    "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'"
+  );
+}
+
+function validateLoopbackHost(req: IncomingMessage, boundPort: number): boolean {
+  const hostHeader = req.headers.host;
+  const hostValue = (Array.isArray(hostHeader) ? hostHeader[0] : hostHeader)?.trim().toLowerCase();
+  if (!hostValue) return false;
+  const allowed = new Set([
+    "127.0.0.1",
+    "localhost",
+    `127.0.0.1:${boundPort}`,
+    `localhost:${boundPort}`
+  ]);
+  return allowed.has(hostValue);
+}
+
+function validateCsrfGuards(req: IncomingMessage, boundPort: number): boolean {
+  const customHeader = req.headers["x-studio-request"];
+  const customValue = Array.isArray(customHeader) ? customHeader[0] : customHeader;
+  if (customValue !== "1") return false;
+
+  const secFetchSite = req.headers["sec-fetch-site"];
+  const fetchSiteValue = Array.isArray(secFetchSite) ? secFetchSite[0] : secFetchSite;
+  if (fetchSiteValue && fetchSiteValue !== "same-origin" && fetchSiteValue !== "none") {
+    return false;
+  }
+
+  const originHeader = req.headers.origin;
+  if (!originHeader) return true;
+  const originValue = (Array.isArray(originHeader) ? originHeader[0] : originHeader).trim().toLowerCase();
+  return originValue === `http://127.0.0.1:${boundPort}` || originValue === `http://localhost:${boundPort}`;
+}
+
+function isAuthorized(req: IncomingMessage, sessions: Map<string, number>, bootstrapToken: string): boolean {
+  const cookieToken = readCookie(req, STUDIO_COOKIE_NAME);
+  if (cookieToken) {
+    const hash = sha256Hex(cookieToken);
+    const expiresAt = sessions.get(hash);
+    if (expiresAt && expiresAt > Date.now()) {
+      return true;
+    }
+    if (expiresAt) {
+      sessions.delete(hash);
+    }
+  }
+  const authorization = req.headers.authorization;
+  const headerValue = Array.isArray(authorization) ? authorization[0] : authorization;
+  if (headerValue?.startsWith("Bearer ")) {
+    const provided = headerValue.slice("Bearer ".length);
+    return secretEquals(provided, bootstrapToken);
+  }
+  return false;
+}
+
+function createSession(sessions: Map<string, number>): string {
+  const now = Date.now();
+  for (const [hash, expiresAt] of sessions.entries()) {
+    if (expiresAt <= now) sessions.delete(hash);
+  }
+  const token = randomBytes(32).toString("base64url");
+  sessions.set(sha256Hex(token), now + SESSION_TTL_MS);
+  return token;
+}
+
+function buildSessionCookie(token: string, ttlMs: number): string {
+  const maxAge = Math.floor(ttlMs / 1000);
+  return `${STUDIO_COOKIE_NAME}=${encodeURIComponent(token)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAge}`;
+}
+
+function buildClearSessionCookie(): string {
+  return `${STUDIO_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`;
+}
+
+function readCookie(req: IncomingMessage, name: string): string | undefined {
+  const raw = req.headers.cookie;
+  const cookieHeader = Array.isArray(raw) ? raw.join("; ") : raw;
+  if (!cookieHeader) return undefined;
+  for (const part of cookieHeader.split(";")) {
+    const trimmed = part.trim();
+    const eqIndex = trimmed.indexOf("=");
+    if (eqIndex <= 0) continue;
+    if (trimmed.slice(0, eqIndex) === name) {
+      return decodeURIComponent(trimmed.slice(eqIndex + 1));
+    }
+  }
+  return undefined;
+}
+
+function omitSecret<T extends { token?: string }>(status: T): Omit<T, "token"> {
+  const { token: _ignored, ...rest } = status;
+  return rest;
+}
+
+function statusForClient<
+  T extends { token?: string; relayAuthMode?: string; configSummary?: { authMode?: string } }
+>(status: T, includeSecrets: boolean): T | Omit<T, "token"> {
+  const isRelayJwt =
+    status.configSummary?.authMode === "relay-jwt" || status.relayAuthMode === "oauth";
+  if (!includeSecrets || isRelayJwt) {
+    return omitSecret(status);
+  }
+  return status;
+}
+
+function sha256Hex(value: string): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+async function readJsonBody(req: IncomingMessage): Promise<unknown> {
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  for await (const chunk of req) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    totalBytes += buffer.length;
+    if (totalBytes > MAX_STUDIO_BODY_BYTES) {
+      throw new StudioHttpError(413, "Request body exceeds Studio size limit.");
+    }
+    chunks.push(buffer);
+  }
+  if (chunks.length === 0) return {};
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  } catch {
+    throw new StudioHttpError(400, "Invalid JSON request body.");
+  }
+}
+
+function sendJson(res: ServerResponse, status: number, body: unknown): void {
+  const payload = JSON.stringify(body);
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Content-Length": String(Buffer.byteLength(payload, "utf8"))
+  });
+  res.end(payload);
+}

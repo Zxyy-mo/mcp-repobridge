@@ -30,14 +30,15 @@ npm run dev
 
 Builds the console, then runs `wrangler dev`, a real local `workerd`
 instance serving both the API and the built console at
-`http://localhost:8787/`. Provide a local admin token via a `.dev.vars` file
+`http://localhost:8787/`. Provide local admin credentials via a `.dev.vars` file
 (gitignored):
 
 ```text
-RELAY_ADMIN_TOKEN="any-value-for-local-testing"
+RELAY_ADMIN_TOKEN="local-machine-token"
+RELAY_ADMIN_PASSWORD="local-console-password"
 ```
 
-Log in at `http://localhost:8787/` with that value to reach the dashboard.
+Log in at `http://localhost:8787/` with `RELAY_ADMIN_PASSWORD`.
 
 ### Console frontend with hot reload
 
@@ -85,6 +86,7 @@ npm run lint --prefix console
 ```bash
 npx wrangler login
 npx wrangler secret put RELAY_ADMIN_TOKEN
+npx wrangler secret put RELAY_ADMIN_PASSWORD
 npm run deploy
 ```
 
@@ -95,8 +97,10 @@ prints the Worker's public URL
 not change the URL or invalidate provisioned connectors (their state lives in
 Durable Object storage, not in the deployed code).
 
-Open that URL in a browser and log in with the same value you set via
-`wrangler secret put RELAY_ADMIN_TOKEN` to reach the admin console.
+Use `RELAY_ADMIN_TOKEN` for scripted Bearer authentication and a different
+value for `RELAY_ADMIN_PASSWORD`, which authenticates browser console sign-in
+and OAuth consent. Existing deployments with only `RELAY_ADMIN_TOKEN` can
+continue to use it in the browser until `RELAY_ADMIN_PASSWORD` is set.
 
 ## Layout
 

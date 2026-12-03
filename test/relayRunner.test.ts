@@ -3,7 +3,7 @@ import type { AddressInfo } from "node:net";
 import { WebSocketServer, type WebSocket as WsSocket } from "ws";
 import { afterEach, describe, expect, it } from "vitest";
 import { KEEPALIVE_PING, KEEPALIVE_PONG } from "../src/relay/protocol.js";
-import { runRelayRunner, type RelayRunnerOptions } from "../src/relay/runnerClient.js";
+import { LOCAL_RELAY_AUTH_HEADER, runRelayRunner, type RelayRunnerOptions } from "../src/relay/runnerClient.js";
 
 type FakeRelay = {
   port: number;
@@ -102,7 +102,13 @@ function startFakeLocalServer(): Promise<FakeLocalServer> {
       for await (const chunk of req) chunks.push(chunk as Buffer);
       const body = Buffer.concat(chunks).toString("utf8");
       res.writeHead(201, { "content-type": "application/json" });
-      res.end(JSON.stringify({ echo: body ? JSON.parse(body) : null, sawHeader: req.headers["x-test-header"] ?? null }));
+      res.end(
+        JSON.stringify({
+          echo: body ? JSON.parse(body) : null,
+          sawHeader: req.headers["x-test-header"] ?? null,
+          sawLocalRelayAuth: req.headers[LOCAL_RELAY_AUTH_HEADER] ?? null
+        })
+      );
     });
     server.listen(0, "127.0.0.1", () => {
       const address = server.address() as AddressInfo;
@@ -189,7 +195,46 @@ describe("relay runner client", () => {
     expect(message.type).toBe("response-end");
     expect(JSON.parse(Buffer.concat(bodyChunks).toString("utf8"))).toEqual({
       echo: { hello: "world" },
-      sawHeader: "abc"
+      sawHeader: "abc",
+      sawLocalRelayAuth: null
+    });
+  });
+
+  it("strips spoofed local relay auth headers from external frames and injects the configured localRelaySecret", async () => {
+    relay = await startFakeRelay();
+    local = await startFakeLocalServer();
+    startRunner({ localRelaySecret: "trusted-local-secret" });
+
+    const ws = await relay.nextConnection();
+    const messages = queueMessages(ws);
+    await messages.next(); // hello
+
+    ws.send(
+      JSON.stringify({
+        type: "request-start",
+        id: "req-auth-1",
+        method: "POST",
+        path: "/mcp/test-connector",
+        query: "",
+        headers: [
+          ["content-type", "application/json"],
+          ["X-RepoBridge-Local-Relay-Auth", "spoofed-value"]
+        ],
+        bodyBase64: Buffer.from(JSON.stringify({ ok: true })).toString("base64")
+      })
+    );
+
+    const head = await messages.next();
+    expect(head).toMatchObject({ type: "response-head", id: "req-auth-1", status: 201 });
+    const bodyChunks: Buffer[] = [];
+    let msg = await messages.next();
+    while (msg.type === "response-chunk") {
+      bodyChunks.push(Buffer.from(msg.dataBase64, "base64"));
+      msg = await messages.next();
+    }
+    expect(msg.type).toBe("response-end");
+    expect(JSON.parse(Buffer.concat(bodyChunks).toString("utf8"))).toMatchObject({
+      sawLocalRelayAuth: "trusted-local-secret"
     });
   });
 

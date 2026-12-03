@@ -1,10 +1,14 @@
 import type { RuntimeConfig } from "../config/config.js";
 import { writeAudit } from "../audit/auditLog.js";
+import { PolicyError } from "../policy/errors.js";
 import { stopSandbox } from "../sandbox/dockerClient.js";
 
 export async function sandboxStopTool(config: RuntimeConfig) {
   const started = Date.now();
   try {
+    if (!config.policy.allowExec) {
+      throw new PolicyError("Sandbox lifecycle controls are disabled by policy (policy.allowExec=false)");
+    }
     const result = await stopSandbox(config);
     await writeAudit(config, {
       timestamp: new Date().toISOString(),

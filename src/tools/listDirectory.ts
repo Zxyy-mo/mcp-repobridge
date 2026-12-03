@@ -11,10 +11,10 @@ export async function listDirectoryTool(config: RuntimeConfig, input: { path: st
     limit: input.limit ?? config.workspace.maxDirectoryEntries,
     continuing: Boolean(input.cursor)
   }, async () => {
-    const target = await resolveWorkspacePath(config.workspace.root, input.path);
-    if (config.policy.denySecretsRead) {
-      assertNotSecretLike(config.workspace.root, target);
-    }
+    const target = await resolveWorkspacePath(config.workspace.root, input.path, {
+      denySecretsRead: config.policy.denySecretsRead,
+      entryType: "directory"
+    });
     const stat = await fs.stat(target);
     if (!stat.isDirectory()) {
       throw new Error("list_directory target must be a directory");
@@ -34,7 +34,11 @@ export async function listDirectoryTool(config: RuntimeConfig, input: { path: st
       const entryPath = path.join(target, entry.name);
       if (config.policy.denySecretsRead) {
         try {
-          assertNotSecretLike(config.workspace.root, entryPath);
+          if (entry.isSymbolicLink()) {
+            await resolveWorkspacePath(config.workspace.root, entryPath, { denySecretsRead: true });
+          } else {
+            assertNotSecretLike(config.workspace.root, entryPath, entry.isDirectory() ? "directory" : "file");
+          }
         } catch {
           continue;
         }
@@ -74,6 +78,11 @@ export async function listDirectoryTool(config: RuntimeConfig, input: { path: st
         : undefined
     };
   }, (result) => ({
-    stdoutBytes: Buffer.byteLength(JSON.stringify(result.entries))
+    stdoutBytes: Buffer.byteLength(JSON.stringify(result.entries)),
+    resultSummary: {
+      workspaceRelative: result.workspaceRelative,
+      entryCount: result.entries.length,
+      truncated: result.truncated
+    }
   }));
 }

@@ -1,0 +1,425 @@
+// Environment-aware HTTP/HTTPS proxy support for outbound Worker Relay requests
+// and WebSocket connections. Node 22.18's built-in fetch() and `ws` do not
+// automatically honor HTTP_PROXY / HTTPS_PROXY, which breaks outbound Worker
+// access in proxied networks. This zero-dependency helper routes non-loopback
+// outbound traffic through standard env proxies while always keeping loopback
+// and NO_PROXY targets direct.
+
+import http from "node:http";
+import https from "node:https";
+import net from "node:net";
+import tls from "node:tls";
+import type { Duplex } from "node:stream";
+
+const PROXY_CONNECT_TIMEOUT_MS = 15_000;
+const MAX_REDIRECTS = 5;
+const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
+
+function isLoopbackHost(hostname: string): boolean {
+  const normalized = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  return (
+    normalized === "localhost" ||
+    normalized === "127.0.0.1" ||
+    normalized === "::1" ||
+    normalized.startsWith("127.") ||
+    normalized.endsWith(".localhost")
+  );
+}
+
+function defaultPortForProtocol(protocol: string): string {
+  if (protocol === "https:" || protocol === "wss:") return "443";
+  return "80";
+}
+
+function formatAuthority(host: string, port: number): string {
+  const cleanHost = host.replace(/^\[|\]$/g, "");
+  return cleanHost.includes(":") ? `[${cleanHost}]:${port}` : `${cleanHost}:${port}`;
+}
+
+export function shouldBypassProxy(targetUrl: URL, env: NodeJS.ProcessEnv = process.env): boolean {
+  if (isLoopbackHost(targetUrl.hostname)) {
+    return true;
+  }
+  const rawNoProxy = env.NO_PROXY ?? env.no_proxy ?? "";
+  if (!rawNoProxy.trim()) {
+    return false;
+  }
+  const targetHost = targetUrl.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  const targetPort = targetUrl.port || defaultPortForProtocol(targetUrl.protocol);
+
+  for (const rawEntry of rawNoProxy.split(",")) {
+    const entry = rawEntry.trim().toLowerCase();
+    if (!entry) continue;
+    if (entry === "*") return true;
+
+    let entryHost = entry;
+    let entryPort: string | undefined;
+    if (entry.startsWith("[")) {
+      const endBracket = entry.indexOf("]");
+      if (endBracket > 0) {
+        entryHost = entry.slice(1, endBracket);
+        const rest = entry.slice(endBracket + 1);
+        if (rest.startsWith(":")) entryPort = rest.slice(1);
+      }
+    } else {
+      const colonIdx = entry.lastIndexOf(":");
+      if (colonIdx > 0 && entry.indexOf(":") === colonIdx) {
+        entryHost = entry.slice(0, colonIdx);
+        entryPort = entry.slice(colonIdx + 1);
+      }
+    }
+
+    if (entryPort && entryPort !== targetPort) continue;
+    if (entryHost.startsWith(".")) {
+      const suffix = entryHost.slice(1);
+      if (targetHost === suffix || targetHost.endsWith(entryHost)) return true;
+    } else if (targetHost === entryHost || targetHost.endsWith(`.${entryHost}`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function resolveEnvProxyUrl(targetUrl: URL, env: NodeJS.ProcessEnv = process.env): URL | undefined {
+  if (shouldBypassProxy(targetUrl, env)) {
+    return undefined;
+  }
+  const isSecure = targetUrl.protocol === "https:" || targetUrl.protocol === "wss:";
+  const rawCandidates = isSecure
+    ? [env.HTTPS_PROXY, env.https_proxy, env.ALL_PROXY, env.all_proxy]
+    : [env.HTTP_PROXY, env.http_proxy, env.ALL_PROXY, env.all_proxy];
+
+  for (const raw of rawCandidates) {
+    const trimmed = raw?.trim();
+    if (!trimmed) continue;
+    try {
+      const normalized = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
+      const parsed = new URL(normalized);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        return parsed;
+      }
+    } catch {
+      // Ignore malformed proxy env vars rather than crashing.
+    }
+  }
+  return undefined;
+}
+
+function buildProxyAuthHeader(proxyUrl: URL): string | undefined {
+  if (!proxyUrl.username && !proxyUrl.password) return undefined;
+  const user = decodeURIComponent(proxyUrl.username);
+  const pass = decodeURIComponent(proxyUrl.password);
+  return `Basic ${Buffer.from(`${user}:${pass}`, "utf8").toString("base64")}`;
+}
+
+class HttpConnectProxyAgent extends https.Agent {
+  private readonly proxyUrl: URL;
+  private readonly secureTarget: boolean;
+
+  constructor(proxyUrl: URL, secureTarget: boolean) {
+    super({ keepAlive: false });
+    this.proxyUrl = proxyUrl;
+    this.secureTarget = secureTarget;
+  }
+
+  // Node's http.Agent invokes createConnection(options, callback) for every new
+  // outbound request (including `ws` WebSocket upgrades).
+  override createConnection(
+    options: https.RequestOptions,
+    callback?: (err: Error | null, stream: Duplex) => void
+  ): Duplex | null | undefined {
+    const done = callback ?? (() => undefined);
+    const rawHost = String(options.host ?? options.hostname ?? "");
+    const targetHost = rawHost.replace(/^\[|\]$/g, "");
+    const targetPort = Number(options.port || (this.secureTarget ? 443 : 80));
+    const authority = formatAuthority(targetHost, targetPort);
+
+    const proxyHost = this.proxyUrl.hostname.replace(/^\[|\]$/g, "");
+    const proxyPort = Number(this.proxyUrl.port || (this.proxyUrl.protocol === "https:" ? 443 : 80));
+    const proxyHeaders: Record<string, string> = {
+      Host: authority
+    };
+    const proxyAuth = buildProxyAuthHeader(this.proxyUrl);
+    if (proxyAuth) {
+      proxyHeaders["Proxy-Authorization"] = proxyAuth;
+    }
+
+    let settled = false;
+    const finish = (err: Error | null, socket?: Duplex): void => {
+      if (settled) return;
+      settled = true;
+      done(err, socket as Duplex);
+    };
+
+    const transport = this.proxyUrl.protocol === "https:" ? https : http;
+    const proxyReq = transport.request({
+      host: proxyHost,
+      port: proxyPort,
+      method: "CONNECT",
+      path: authority,
+      headers: proxyHeaders,
+      ...(this.proxyUrl.protocol === "https:" ? { rejectUnauthorized: true } : {})
+    });
+
+    proxyReq.setTimeout(PROXY_CONNECT_TIMEOUT_MS, () => {
+      proxyReq.destroy(
+        new Error(`Timed out connecting to ${authority} via proxy ${this.proxyUrl.origin}.`)
+      );
+    });
+
+    proxyReq.once("connect", (res, socket, head) => {
+      proxyReq.setTimeout(0);
+      if (res.statusCode !== 200) {
+        socket.destroy();
+        finish(
+          new Error(
+            `Proxy ${this.proxyUrl.origin} rejected CONNECT ${authority} with HTTP ${res.statusCode ?? "unknown"}.`
+          )
+        );
+        return;
+      }
+      if (head && head.length > 0) {
+        socket.unshift(head);
+      }
+      if (!this.secureTarget) {
+        finish(null, socket);
+        return;
+      }
+      const servername = options.servername ?? (net.isIP(targetHost) ? undefined : targetHost);
+      const tlsSocket = tls.connect({
+        socket,
+        servername,
+        rejectUnauthorized: true,
+        ALPNProtocols: ["http/1.1"]
+      });
+      finish(null, tlsSocket);
+    });
+
+    proxyReq.once("error", (error) => {
+      finish(error instanceof Error ? error : new Error(String(error)));
+    });
+
+    proxyReq.end();
+    return undefined;
+  }
+}
+
+export function createProxyWebSocketAgent(
+  targetUrlInput: string | URL,
+  env: NodeJS.ProcessEnv = process.env
+): http.Agent | undefined {
+  const targetUrl = typeof targetUrlInput === "string" ? new URL(targetUrlInput) : targetUrlInput;
+  const proxyUrl = resolveEnvProxyUrl(targetUrl, env);
+  if (!proxyUrl) return undefined;
+  const secureTarget = targetUrl.protocol === "wss:" || targetUrl.protocol === "https:";
+  return new HttpConnectProxyAgent(proxyUrl, secureTarget);
+}
+
+async function normalizeRequestBody(body: BodyInit | null | undefined): Promise<Buffer | undefined> {
+  if (body === undefined || body === null) return undefined;
+  if (typeof body === "string") return Buffer.from(body, "utf8");
+  if (body instanceof Uint8Array) return Buffer.from(body.buffer, body.byteOffset, body.byteLength);
+  if (body instanceof ArrayBuffer) return Buffer.from(body);
+  if (ArrayBuffer.isView(body)) return Buffer.from(body.buffer, body.byteOffset, body.byteLength);
+  if (body instanceof URLSearchParams) return Buffer.from(body.toString(), "utf8");
+  const arrayBuffer = await new Response(body).arrayBuffer();
+  return Buffer.from(arrayBuffer);
+}
+
+function sendViaProxyOnce(
+  targetUrl: URL,
+  proxyUrl: URL,
+  method: string,
+  headers: Headers,
+  bodyBuffer: Buffer | undefined,
+  signal?: AbortSignal | null
+): Promise<Response> {
+  return new Promise<Response>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason instanceof Error ? signal.reason : new Error("Request aborted."));
+      return;
+    }
+
+    const outgoingHeaders: Record<string, string> = {};
+    headers.forEach((value, key) => {
+      outgoingHeaders[key] = value;
+    });
+    if (bodyBuffer && !headers.has("content-length")) {
+      outgoingHeaders["content-length"] = String(bodyBuffer.byteLength);
+    }
+
+    const isSecureTarget = targetUrl.protocol === "https:";
+    let req: http.ClientRequest;
+
+    if (isSecureTarget) {
+      const agent = new HttpConnectProxyAgent(proxyUrl, true);
+      req = https.request(
+        {
+          protocol: "https:",
+          hostname: targetUrl.hostname.replace(/^\[|\]$/g, ""),
+          port: targetUrl.port ? Number(targetUrl.port) : 443,
+          path: `${targetUrl.pathname}${targetUrl.search}`,
+          method,
+          headers: outgoingHeaders,
+          agent
+        },
+        handleIncomingResponse
+      );
+    } else {
+      const proxyHost = proxyUrl.hostname.replace(/^\[|\]$/g, "");
+      const proxyPort = Number(proxyUrl.port || (proxyUrl.protocol === "https:" ? 443 : 80));
+      const proxyAuth = buildProxyAuthHeader(proxyUrl);
+      if (proxyAuth) {
+        outgoingHeaders["proxy-authorization"] = proxyAuth;
+      }
+      if (!headers.has("host")) {
+        outgoingHeaders.host = targetUrl.host;
+      }
+      const transport = proxyUrl.protocol === "https:" ? https : http;
+      req = transport.request(
+        {
+          host: proxyHost,
+          port: proxyPort,
+          method,
+          path: targetUrl.toString(),
+          headers: outgoingHeaders,
+          ...(proxyUrl.protocol === "https:" ? { rejectUnauthorized: true } : {})
+        },
+        handleIncomingResponse
+      );
+    }
+
+    let settled = false;
+    const cleanupAbort = (): void => {
+      if (signal) signal.removeEventListener("abort", onAbort);
+    };
+    const onAbort = (): void => {
+      const abortErr = signal?.reason instanceof Error ? signal.reason : new Error("Request aborted.");
+      req.destroy(abortErr);
+    };
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    function handleIncomingResponse(res: http.IncomingMessage): void {
+      const chunks: Buffer[] = [];
+      res.on("data", (chunk: Buffer | string) => {
+        chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+      });
+      res.once("error", (err) => {
+        if (settled) return;
+        settled = true;
+        cleanupAbort();
+        reject(err);
+      });
+      res.once("end", () => {
+        if (settled) return;
+        settled = true;
+        cleanupAbort();
+        const status = res.statusCode ?? 502;
+        const responseHeaders = new Headers();
+        for (const [key, value] of Object.entries(res.headers)) {
+          if (value === undefined) continue;
+          if (Array.isArray(value)) {
+            for (const item of value) responseHeaders.append(key, item);
+          } else {
+            responseHeaders.append(key, value);
+          }
+        }
+        const payload = NULL_BODY_STATUSES.has(status) ? null : Buffer.concat(chunks);
+        resolve(new Response(payload, { status, statusText: res.statusMessage ?? "", headers: responseHeaders }));
+      });
+    }
+
+    req.once("error", (err) => {
+      if (settled) return;
+      settled = true;
+      cleanupAbort();
+      reject(err);
+    });
+
+    if (bodyBuffer) {
+      req.write(bodyBuffer);
+    }
+    req.end();
+  });
+}
+
+export async function proxyAwareFetch(
+  input: string | URL | Request,
+  init?: RequestInit
+): Promise<Response> {
+  const initialUrl =
+    typeof input === "string"
+      ? new URL(input)
+      : input instanceof URL
+        ? input
+        : new URL(input.url);
+
+  const initialProxy = resolveEnvProxyUrl(initialUrl);
+  if (!initialProxy) {
+    return fetch(input, init);
+  }
+
+  let currentUrl = initialUrl;
+  let method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
+  const baseHeaders = new Headers(input instanceof Request ? input.headers : undefined);
+  if (init?.headers) {
+    new Headers(init.headers).forEach((value, key) => baseHeaders.set(key, value));
+  }
+  let bodyBuffer = await normalizeRequestBody(
+    init?.body !== undefined ? init.body : input instanceof Request ? input.body : undefined
+  );
+  const redirectMode = init?.redirect ?? "follow";
+
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+    const proxyUrl = resolveEnvProxyUrl(currentUrl);
+    const response = proxyUrl
+      ? await sendViaProxyOnce(currentUrl, proxyUrl, method, baseHeaders, bodyBuffer, init?.signal)
+      : await fetch(currentUrl, {
+          method,
+          headers: baseHeaders,
+          body: bodyBuffer ? (new Uint8Array(bodyBuffer) as BodyInit) : undefined,
+          redirect: "manual",
+          signal: init?.signal
+        });
+
+    const location = response.headers.get("location");
+    const isRedirect = response.status >= 300 && response.status < 400 && Boolean(location);
+    if (!isRedirect || redirectMode === "manual") {
+      return response;
+    }
+    if (redirectMode === "error") {
+      throw new TypeError(`Unexpected redirect (${response.status}) for ${currentUrl.toString()}`);
+    }
+    if (hop === MAX_REDIRECTS) {
+      throw new TypeError(`Too many redirects for ${initialUrl.toString()}`);
+    }
+
+    const nextUrl = new URL(location!, currentUrl);
+    if (nextUrl.origin !== currentUrl.origin) {
+      baseHeaders.delete("authorization");
+      baseHeaders.delete("cookie");
+    }
+    if (response.status === 303 || ((response.status === 301 || response.status === 302) && method === "POST")) {
+      method = "GET";
+      bodyBuffer = undefined;
+      baseHeaders.delete("content-length");
+      baseHeaders.delete("content-type");
+    }
+    currentUrl = nextUrl;
+  }
+
+  throw new TypeError(`Too many redirects for ${initialUrl.toString()}`);
+}
+
+export function formatNetworkError(error: unknown): string {
+  if (!(error instanceof Error)) return String(error);
+  const cause = (error as { cause?: unknown }).cause;
+  if (cause instanceof Error) {
+    const code = (cause as NodeJS.ErrnoException).code;
+    const detail = code ? `${code}: ${cause.message}` : cause.message;
+    return `${error.message} (${detail})`;
+  }
+  return error.message;
+}

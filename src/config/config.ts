@@ -5,6 +5,8 @@ import { z } from "zod";
 const ENV_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const EXTENSION_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/;
 
+export const SafetyModeSchema = z.enum(["read-only-sandbox", "read-only-strict", "sandbox-plus-handoff"]);
+
 const ExtensionsSchema = z.object({
   enabled: z.boolean().default(false),
   hostMcpEnabled: z.boolean().default(false),
@@ -61,21 +63,40 @@ const ExtensionsSchema = z.object({
   mcpServers: []
 });
 
+export const RelayJwtConfigSchema = z.object({
+  jwksUrl: z.string().url(),
+  expectedIssuer: z.string().url(),
+  expectedAudience: z.string().url(),
+  expectedConnectorId: z.string().min(1).max(128),
+  expectedAuthGeneration: z.string().min(1).max(128).optional(),
+  requiredScope: z.string().min(1).max(128).default("mcp"),
+  jwksCacheTtlMs: z.number().int().positive().max(3_600_000).default(300_000),
+  clockSkewSec: z.number().int().min(0).max(300).default(30),
+  resourceMetadataUrl: z.string().url().optional()
+});
+
 export const ConfigSchema = z.object({
+  safetyMode: SafetyModeSchema.optional(),
   server: z.object({
     host: z.string().default("127.0.0.1"),
     port: z.number().int().min(0).max(65535).default(8765),
     transport: z.enum(["stdio", "streamable-http"]).default("stdio"),
+    authMode: z.enum(["static-bearer", "relay-jwt"]).default("static-bearer"),
     authTokenEnv: z.string().default("SECURE_MCP_TOKEN"),
+    relayJwt: RelayJwtConfigSchema.optional(),
     allowedOrigins: z.array(z.string()).default([
       "https://chatgpt.com",
-      "https://chat.openai.com"
+      "https://chat.openai.com",
+      "https://gemini.google.com"
     ]),
     allowedHosts: z.array(z.string()).default([
       "127.0.0.1",
       "localhost",
       "*.trycloudflare.com"
     ]),
+    sessionMode: z.enum(["stateful", "auto", "stateless"]).default("auto"),
+    toolProfile: z.enum(["full", "compact"]).default("full"),
+    toolResultMode: z.enum(["summary-only", "text-and-structured"]).default("text-and-structured"),
     maxSessions: z.number().int().positive().default(100),
     sessionTtlMs: z.number().int().positive().default(1800000)
   }),
@@ -102,6 +123,8 @@ export const ConfigSchema = z.object({
     tmpfs: z.array(z.string()).default(["/tmp:rw,nosuid,nodev,size=512m"]),
     timeoutMs: z.number().int().positive().default(30000),
     maxOutputBytes: z.number().int().positive().default(200000),
+    maxSnapshotFiles: z.number().int().positive().default(50_000),
+    maxSnapshotBytes: z.number().int().positive().default(1024 ** 3),
     taskPath: z.string().default(".secure-mcp/sandbox-tasks"),
     commandYieldMs: z.number().int().positive().default(8000),
     maxTaskLogBytes: z.number().int().positive().default(1048576),
@@ -117,12 +140,12 @@ export const ConfigSchema = z.object({
   }),
   audit: z.object({
     enabled: z.boolean().default(true),
-    path: z.string().default(".secure-mcp/audit.log")
-  }),
+    path: z.string().optional()
+  }).default({ enabled: true }),
   extensions: ExtensionsSchema,
   codexHandoff: z.object({
     enabled: z.boolean().default(false),
-    queuePath: z.string().default(".secure-mcp/codex-tasks"),
+    queuePath: z.string().min(1).optional(),
     maxPromptBytes: z.number().int().positive().default(24000),
     maxResultBytes: z.number().int().positive().default(200000),
     maxTasksListed: z.number().int().positive().default(50),
@@ -160,7 +183,6 @@ export const ConfigSchema = z.object({
     allowedEnvPrefixes: z.array(z.string()).default(["CODEX_"])
   }).default({
     enabled: false,
-    queuePath: ".secure-mcp/codex-tasks",
     maxPromptBytes: 24000,
     maxResultBytes: 200000,
     maxTasksListed: 50,
@@ -199,9 +221,11 @@ export const ConfigSchema = z.object({
   }),
   relay: z.object({
     enabled: z.boolean().default(false),
+    authMode: z.enum(["bearer", "oauth"]).default("bearer"),
     connectorId: z.string().min(1).optional(),
     relayBaseUrl: z.string().min(1).optional(),
     pairingSecretEnv: z.string().default("SECURE_MCP_RELAY_PAIRING_SECRET"),
+    localAuthHeaderEnv: z.string().regex(ENV_NAME_PATTERN).default("SECURE_MCP_TOKEN"),
     localMcpUrl: z.string().min(1).optional(),
     reconnectMinDelayMs: z.number().int().positive().default(1000),
     reconnectMaxDelayMs: z.number().int().positive().default(30000),
@@ -213,16 +237,44 @@ export const ConfigSchema = z.object({
     path: ["heartbeatIntervalMs"]
   }).default({
     enabled: false,
+    authMode: "bearer",
     pairingSecretEnv: "SECURE_MCP_RELAY_PAIRING_SECRET",
+    localAuthHeaderEnv: "SECURE_MCP_TOKEN",
     reconnectMinDelayMs: 1000,
     reconnectMaxDelayMs: 30000,
     headTimeoutMs: 60000,
     heartbeatIntervalMs: 25000,
     heartbeatTimeoutMs: 75000
   })
-});
+}).superRefine((config, ctx) => {
+  if (config.server.authMode === "relay-jwt" && !config.server.relayJwt) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["server", "relayJwt"],
+      message: "server.relayJwt is required when server.authMode is relay-jwt"
+    });
+  }
+}).transform(enforceSafetyMode);
 
 export type RuntimeConfig = z.infer<typeof ConfigSchema>;
+
+// Also used at server entry points that accept typed configs directly.
+export function enforceSafetyMode<T extends {
+  safetyMode?: z.infer<typeof SafetyModeSchema>;
+  policy: { allowExec: boolean };
+  codexHandoff: { enabled: boolean };
+  extensions: { hostMcpEnabled: boolean };
+  audit: { enabled: boolean };
+}>(config: T): T {
+  if (config.safetyMode !== "read-only-strict") return config;
+  return {
+    ...config,
+    policy: { ...config.policy, allowExec: false },
+    codexHandoff: { ...config.codexHandoff, enabled: false },
+    extensions: { ...config.extensions, hostMcpEnabled: false },
+    audit: { ...config.audit, enabled: false }
+  };
+}
 
 export async function loadConfig(configPath: string): Promise<RuntimeConfig> {
   const raw = await fs.readFile(configPath, "utf8");

@@ -12,20 +12,59 @@ export class ApiError extends Error {
   }
 }
 
+export type ConnectorAuthMode = "bearer" | "oauth";
+
 export type ConnectorSummary = {
   connectorId: string;
   label: string | null;
   createdAt: string;
   rotatedAt: string | null;
+  authMode: ConnectorAuthMode;
+  authGeneration: string | null;
+  oauthGrantCount: number;
+  hasStaticOAuthClient: boolean;
+  staticOAuthClientId: string | null;
   lastAttachAt: string | null;
   runnerAttached: boolean;
   runner: { name: string; version: string } | null;
 };
 
+export type OAuthGrantSummary = {
+  grantId: string;
+  clientId: string;
+  clientName: string | null;
+  scope: string;
+  createdAt: number;
+  lastUsedAt: number;
+  expiresAt: number;
+};
+
+export type ConnectorOAuthStatus = {
+  authMode: ConnectorAuthMode;
+  authGeneration: string | null;
+  staticClient: {
+    clientId: string;
+    clientName: string | null;
+    createdAt: number;
+  } | null;
+  grants: OAuthGrantSummary[];
+};
+
+export type CreatedStaticOAuthClient = {
+  clientId: string;
+  clientSecret: string;
+  clientName: string | null;
+  createdAt: number;
+};
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, {
     credentials: "same-origin",
-    headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
+    headers: {
+      "Content-Type": "application/json",
+      "X-Relay-Console": "1",
+      ...(init?.headers ?? {})
+    },
     ...init
   });
   if (response.status === 204) return undefined as T;
@@ -52,15 +91,70 @@ export async function listConnectors(): Promise<ConnectorSummary[]> {
   return body.connectors;
 }
 
-export type ProvisionResult = { connectorId: string; pairingSecret: string; label: string | null; createdAt: string };
+export type ProvisionResult = {
+  connectorId: string;
+  pairingSecret: string;
+  label: string | null;
+  authMode: ConnectorAuthMode;
+  authGeneration: string | null;
+  createdAt: string;
+};
 
-export async function createConnector(label: string): Promise<ProvisionResult> {
+export async function createConnector(
+  label: string,
+  authMode: ConnectorAuthMode = "bearer"
+): Promise<ProvisionResult> {
   const connectorId = generateConnectorId();
-  const result = await request<{ pairingSecret: string; label: string | null; createdAt: string }>(
-    `/admin/connectors/${encodeURIComponent(connectorId)}`,
-    { method: "POST", body: JSON.stringify(label ? { label } : {}) }
-  );
+  const payload: Record<string, unknown> = { authMode };
+  if (label) payload.label = label;
+  const result = await request<{
+    pairingSecret: string;
+    label: string | null;
+    authMode: ConnectorAuthMode;
+    authGeneration: string | null;
+    createdAt: string;
+  }>(`/admin/connectors/${encodeURIComponent(connectorId)}`, {
+    method: "POST",
+    body: JSON.stringify(payload)
+  });
   return { connectorId, ...result };
+}
+
+export function updateConnectorAuthMode(
+  connectorId: string,
+  authMode: ConnectorAuthMode
+): Promise<{ authMode: ConnectorAuthMode; authGeneration: string | null; pairingSecret?: string }> {
+  return request(`/admin/connectors/${encodeURIComponent(connectorId)}`, {
+    method: "PATCH",
+    body: JSON.stringify({ authMode })
+  });
+}
+
+export function getConnectorOAuth(connectorId: string): Promise<ConnectorOAuthStatus> {
+  return request(`/admin/connectors/${encodeURIComponent(connectorId)}/oauth`);
+}
+
+export function createStaticOAuthClient(
+  connectorId: string,
+  clientName?: string
+): Promise<CreatedStaticOAuthClient> {
+  return request(`/admin/connectors/${encodeURIComponent(connectorId)}/oauth-client`, {
+    method: "POST",
+    body: JSON.stringify(clientName ? { clientName } : {})
+  });
+}
+
+export function deleteStaticOAuthClient(connectorId: string): Promise<void> {
+  return request(`/admin/connectors/${encodeURIComponent(connectorId)}/oauth-client`, {
+    method: "DELETE"
+  });
+}
+
+export function revokeOAuthGrants(connectorId: string, grantId?: string): Promise<void> {
+  const path = grantId
+    ? `/admin/connectors/${encodeURIComponent(connectorId)}/oauth-grants/${encodeURIComponent(grantId)}`
+    : `/admin/connectors/${encodeURIComponent(connectorId)}/oauth-grants`;
+  return request(path, { method: "DELETE" });
 }
 
 export function rotateConnector(connectorId: string): Promise<{ pairingSecret: string; rotatedAt: string }> {

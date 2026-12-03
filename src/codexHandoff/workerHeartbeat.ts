@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
-import { constants } from "node:fs";
 import path from "node:path";
 import type { RuntimeConfig } from "../config/config.js";
 import { ensureHandoffEnabled, ensureQueuePaths } from "./taskStore.js";
+import { readPrivateStateFile, writePrivateStateFile } from "./privateState.js";
 
 export type WorkerHeartbeat = {
   schemaVersion: 1;
@@ -38,9 +38,7 @@ export async function writeWorkerHeartbeat(
   };
   workerStartedAt.set(input.workerId, heartbeat.startedAt);
   const destination = path.join(heartbeatsDir, `${workerFileId(input.workerId)}.json`);
-  const temporary = path.join(heartbeatsDir, `.${workerFileId(input.workerId)}.${process.pid}.${Date.now()}.tmp`);
-  await fs.writeFile(temporary, `${JSON.stringify(heartbeat)}\n`, { mode: 0o600 });
-  await fs.rename(temporary, destination);
+  await writePrivateStateFile(destination, `${JSON.stringify(heartbeat)}\n`);
   return heartbeat;
 }
 
@@ -53,22 +51,16 @@ export async function listWorkerHeartbeats(config: RuntimeConfig): Promise<{
   const entries = await fs.readdir(heartbeatsDir);
   const now = Date.now();
   const workers: Array<WorkerHeartbeat & { online: boolean }> = [];
-  for (const entry of entries.filter((name) => name.endsWith(".json")).sort()) {
+  for (const entry of entries.filter((name) => /^[a-f0-9]{24}\.json$/.test(name)).sort()) {
     try {
-      const handle = await fs.open(path.join(heartbeatsDir, entry), constants.O_RDONLY | constants.O_NOFOLLOW);
-      let heartbeat: WorkerHeartbeat;
-      try {
-        const stat = await handle.stat();
-        if (!stat.isFile()) continue;
-        heartbeat = JSON.parse(await handle.readFile("utf8")) as WorkerHeartbeat;
-      } finally {
-        await handle.close();
-      }
+      const heartbeat = JSON.parse(await readPrivateStateFile(path.join(heartbeatsDir, entry), 4096)) as WorkerHeartbeat;
+      const lastSeen = Date.parse(heartbeat.lastSeenAt);
       if (
         heartbeat.schemaVersion !== 1 ||
-        !heartbeat.workerId ||
-        !heartbeat.lastSeenAt ||
-        !heartbeat.startedAt ||
+        typeof heartbeat.workerId !== "string" ||
+        entry !== `${workerFileId(heartbeat.workerId)}.json` ||
+        !Number.isFinite(lastSeen) ||
+        !Number.isFinite(Date.parse(heartbeat.startedAt)) ||
         (heartbeat.status !== "idle" && heartbeat.status !== "running")
       ) continue;
       workers.push({
@@ -79,7 +71,7 @@ export async function listWorkerHeartbeats(config: RuntimeConfig): Promise<{
         taskId: typeof heartbeat.taskId === "string" ? heartbeat.taskId : undefined,
         startedAt: heartbeat.startedAt,
         lastSeenAt: heartbeat.lastSeenAt,
-        online: now - Date.parse(heartbeat.lastSeenAt) <= config.codexHandoff.workerHeartbeatTtlMs
+        online: lastSeen <= now && now - lastSeen <= config.codexHandoff.workerHeartbeatTtlMs
       });
     } catch {
       // Ignore partial or invalid heartbeat files; the next worker tick replaces them atomically.

@@ -16,6 +16,7 @@ import {
 } from "../src/extensions/skills.js";
 import { workspaceInfoTool } from "../src/tools/workspaceInfo.js";
 import { mcpCallTool } from "../src/tools/extensions.js";
+import { projectServiceStatePath } from "../src/utils/serviceState.js";
 import { testConfig } from "./helpers.js";
 
 const temporaryRoots: string[] = [];
@@ -159,7 +160,7 @@ describe("trusted host MCP gateway", () => {
       discoveryRevision: `${discovery.discoveryRevision}-tampered`
     })).rejects.toMatchObject<Partial<StructuredToolError>>({ toolCode: "MCP_DISCOVERY_STALE" });
 
-    const auditedConfig = { ...config, audit: { enabled: true, path: ".secure-mcp/audit.log" } };
+    const auditedConfig = { ...config, audit: { enabled: true } };
     await mcpCallTool(auditedConfig, {
       server: "fake",
       tool: "echo",
@@ -167,7 +168,7 @@ describe("trusted host MCP gateway", () => {
       discoveryId: discovery.discoveryId,
       discoveryRevision: discovery.discoveryRevision
     });
-    const audit = await fs.readFile(path.join(root, ".secure-mcp", "audit.log"), "utf8");
+    const audit = await fs.readFile(projectServiceStatePath(root, "audit.log"), "utf8");
     expect(audit).toContain('"argumentKeys":["text"]');
     expect(audit).not.toContain("sensitive-upstream-argument");
   });

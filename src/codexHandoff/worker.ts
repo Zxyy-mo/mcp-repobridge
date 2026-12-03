@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import fs from "node:fs/promises";
 import type { RuntimeConfig } from "../config/config.js";
 import { writeAudit } from "../audit/auditLog.js";
 import {
@@ -304,10 +305,11 @@ async function detectContextDrift(
   task: CodexTask
 ): Promise<NonNullable<NonNullable<CodexTask["result"]>["contextDrift"]>> {
   const drift: NonNullable<NonNullable<CodexTask["result"]>["contextDrift"]> = [];
+  const workspaceRoot = await fs.realpath(config.workspace.root);
   for (const expected of task.baseline?.relevantFiles ?? []) {
     try {
       const actual = await sha256File(
-        path.join(config.workspace.root, expected.path),
+        path.join(workspaceRoot, expected.path),
         config.workspace.maxHashBytes
       );
       if (actual.sha256 !== expected.sha256) {

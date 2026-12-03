@@ -1,5 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
+import { openRegularFile, readBoundedFile } from "../utils/safeFile.js";
 
 export type ProjectTask = {
   name: string;
@@ -17,8 +18,10 @@ export type ProjectDiagnostic = {
 };
 
 const SAFE_TASK_NAME = /^[A-Za-z0-9][A-Za-z0-9:_./-]{0,199}$/;
+const MAX_TASK_METADATA_BYTES = 1024 * 1024;
 
 export async function discoverProjectTasks(root: string): Promise<ProjectTask[]> {
+  root = await fs.realpath(root);
   const tasks = new Map<string, ProjectTask>();
   await discoverPackageTasks(root, tasks);
   if (await isFile(root, "go.mod")) {
@@ -80,7 +83,7 @@ export function parseProjectDiagnostics(output: string, limit = 100): ProjectDia
 
 async function discoverPackageTasks(root: string, tasks: Map<string, ProjectTask>) {
   try {
-    const manifest = JSON.parse(await fs.readFile(path.join(root, "package.json"), "utf8")) as {
+    const manifest = JSON.parse(await readTaskMetadata(root, "package.json")) as {
       scripts?: Record<string, unknown>;
     };
     const runner = await packageRunner(root);
@@ -100,7 +103,7 @@ async function discoverPackageTasks(root: string, tasks: Map<string, ProjectTask
 
 async function discoverMakeTasks(root: string, tasks: Map<string, ProjectTask>) {
   try {
-    const content = await fs.readFile(path.join(root, "Makefile"), "utf8");
+    const content = await readTaskMetadata(root, "Makefile");
     for (const line of content.split(/\r?\n/)) {
       if (/^[.\t]/.test(line)) continue;
       const match = /^([A-Za-z0-9][A-Za-z0-9_.-]{0,199})\s*:/.exec(line);
@@ -126,9 +129,20 @@ async function packageRunner(root: string): Promise<string> {
 
 async function isFile(root: string, name: string): Promise<boolean> {
   try {
-    return (await fs.stat(path.join(root, name))).isFile();
+    return (await fs.lstat(path.join(root, name))).isFile();
   } catch {
     return false;
+  }
+}
+
+async function readTaskMetadata(root: string, name: string): Promise<string> {
+  const handle = await openRegularFile(path.join(root, name), { root, singleLink: true });
+  try {
+    const bytes = await readBoundedFile(handle, MAX_TASK_METADATA_BYTES + 1);
+    if (bytes.length > MAX_TASK_METADATA_BYTES) throw new Error("Project task metadata exceeds the size limit");
+    return bytes.toString("utf8");
+  } finally {
+    await handle.close();
   }
 }
 

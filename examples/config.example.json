@@ -54,8 +54,7 @@
     "denySecretsRead": true
   },
   "audit": {
-    "enabled": true,
-    "path": ".secure-mcp/audit.log"
+    "enabled": true
   },
   "extensions": {
     "enabled": false,
@@ -85,7 +84,6 @@
   },
   "codexHandoff": {
     "enabled": false,
-    "queuePath": ".secure-mcp/codex-tasks",
     "maxPromptBytes": 24000,
     "maxResultBytes": 200000,
     "maxTasksListed": 50,

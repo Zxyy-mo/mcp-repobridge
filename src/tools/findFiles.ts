@@ -1,20 +1,13 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import fg from "fast-glob";
 import type { RuntimeConfig } from "../config/config.js";
 import { auditToolCall } from "../audit/auditLog.js";
 import { PolicyError } from "../policy/errors.js";
-import { assertNotSecretLike, resolveWorkspacePath } from "../policy/pathPolicy.js";
+import { isSecretLikeRelativePath, resolveWorkspacePath } from "../policy/pathPolicy.js";
 import { decodeCursor, encodeCursor } from "../utils/cursor.js";
-
-const DEFAULT_EXCLUDES = [
-  "**/.git/**",
-  "**/node_modules/**",
-  "**/dist/**",
-  "**/build/**",
-  "**/coverage/**",
-  "**/.secure-mcp/**"
-];
+import {
+  collectSearchPaths, compareSearchPaths, isSkippableSearchError, matchSearchPaths, MAX_GLOB_LENGTH, normalizeGlobPatterns
+} from "./workspaceSearch.js";
 
 export type FindFileResult = {
   path: string;
@@ -28,76 +21,66 @@ export async function findFilesTool(
 ) {
   return auditToolCall(config, "find_files", {
     path: input.path ?? ".",
-    pattern: input.pattern,
+    pattern: input.pattern.slice(0, MAX_GLOB_LENGTH),
     maxResults: input.maxResults,
     continuing: Boolean(input.cursor)
   }, async () => {
-    if (!input.pattern) {
-      throw new PolicyError("find_files pattern cannot be empty");
-    }
-    const searchRoot = await resolveWorkspacePath(config.workspace.root, input.path ?? ".");
-    if (config.policy.denySecretsRead) {
-      assertNotSecretLike(config.workspace.root, searchRoot);
-    }
-    const stat = await fs.stat(searchRoot);
-    if (!stat.isDirectory()) {
+    if (!input.pattern) throw new PolicyError("find_files pattern cannot be empty");
+    const [pattern] = normalizeGlobPatterns([input.pattern]);
+    const workspaceRoot = await fs.realpath(config.workspace.root);
+    const searchRoot = await resolveWorkspacePath(workspaceRoot, input.path ?? ".", {
+      denySecretsRead: config.policy.denySecretsRead,
+      followSymlinks: false,
+      entryType: "directory"
+    });
+    if (!(await fs.lstat(searchRoot)).isDirectory()) {
       throw new Error("find_files path must be a directory");
     }
 
-    const pattern = normalizeGlobPattern(input.pattern);
     const maxResults = Math.min(input.maxResults ?? 100, 1000);
-    const workspaceRelativeRoot = path.relative(config.workspace.root, searchRoot).replace(/\\/g, "/");
+    const workspaceRelativeRoot = path.relative(workspaceRoot, searchRoot).replace(/\\/g, "/");
     const scope = { path: workspaceRelativeRoot, pattern };
     const position = decodeCursor<{ after: string }>(input.cursor, "find_files", scope);
-    const paths = (await fg(pattern, {
-      cwd: searchRoot,
-      dot: true,
-      onlyFiles: false,
-      unique: true,
-      ignore: DEFAULT_EXCLUDES,
-      suppressErrors: true
-    })).sort((left, right) => left.localeCompare(right));
+    if (input.cursor && (!position || typeof position.after !== "string" || !position.after)) {
+      throw new PolicyError("Invalid find_files cursor position");
+    }
+    const search = await collectSearchPaths(config, workspaceRoot, searchRoot, "all");
+    const paths = matchSearchPaths(search, [pattern]).sort(compareSearchPaths);
     const results: FindFileResult[] = [];
-    const resultPositions: string[] = [];
+    let lastPosition: string | undefined;
+    let hasMore = false;
     for (const match of paths) {
-      if (position && match.localeCompare(position.after) <= 0) continue;
+      if (position && compareSearchPaths(match, position.after) <= 0) continue;
       const absolutePath = path.join(searchRoot, match);
-      let realPath: string;
       try {
-        realPath = await resolveWorkspacePath(config.workspace.root, absolutePath);
-      } catch {
-        continue;
-      }
-      try {
-        if (config.policy.denySecretsRead) {
-          assertNotSecretLike(config.workspace.root, realPath);
+        if (await fs.realpath(absolutePath) !== absolutePath) continue;
+        const stat = await fs.lstat(absolutePath);
+        if (!stat.isDirectory() && !stat.isFile()) continue;
+        const workspacePath = path.posix.join(workspaceRelativeRoot, match);
+        const type = stat.isDirectory() ? "directory" : "file";
+        if (config.policy.denySecretsRead && isSecretLikeRelativePath(workspacePath, type)) continue;
+        if (results.length >= maxResults) {
+          hasMore = true;
+          break;
         }
-      } catch {
-        continue;
+        results.push({
+          path: workspacePath,
+          type,
+          size: stat.size
+        });
+        lastPosition = match;
+      } catch (error) {
+        if (!isSkippableSearchError(error)) throw error;
       }
-      const entryStat = await fs.lstat(absolutePath);
-      results.push({
-        path: path.relative(config.workspace.root, realPath).replace(/\\/g, "/"),
-        type: entryStat.isFile() ? "file" : entryStat.isDirectory() ? "directory" : entryStat.isSymbolicLink() ? "symlink" : "other",
-        size: entryStat.size
-      });
-      resultPositions.push(match);
-      if (results.length > maxResults) break;
     }
 
-    const hasMore = results.length > maxResults;
-    if (hasMore) {
-      results.pop();
-      resultPositions.pop();
-    }
-    const lastPosition = resultPositions.at(-1);
     const nextCursor = hasMore && lastPosition
       ? encodeCursor("find_files", scope, { after: lastPosition })
       : undefined;
 
     return {
       results,
-      truncated: hasMore,
+      truncated: hasMore || search.truncated,
       nextCursor,
       nextAction: nextCursor
         ? {
@@ -108,17 +91,10 @@ export async function findFilesTool(
         : undefined
     };
   }, (result) => ({
-    stdoutBytes: Buffer.byteLength(JSON.stringify(result.results))
+    stdoutBytes: Buffer.byteLength(JSON.stringify(result.results)),
+    resultSummary: {
+      resultCount: result.results.length,
+      truncated: result.truncated
+    }
   }));
-}
-
-function normalizeGlobPattern(pattern: string): string {
-  if (path.isAbsolute(pattern) || pattern.startsWith("!")) {
-    throw new PolicyError(`Unsafe glob pattern: ${pattern}`);
-  }
-  const normalized = pattern.replace(/\\/g, "/");
-  if (normalized.split("/").includes("..")) {
-    throw new PolicyError(`Unsafe glob pattern: ${pattern}`);
-  }
-  return normalized;
 }

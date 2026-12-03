@@ -9,11 +9,6 @@ MCP RepoBridge 可以让 ChatGPT 或其他 MCP client 连接到一个项目 work
 
 它不是一个完整 agent 框架，也不是要替代你的开发环境。它更像一座小桥：把 LLM 的交互界面、安全的项目上下文读取、Docker 沙箱执行，以及可选的 Codex handoff 串起来。
 
-> [!IMPORTANT]
-> **项目状态（2026 年 11 月）。** ChatGPT 与 Codex 的使用额度将于 2026 年 12 月合并。
-> 届时额度共用，本项目存在的主要前提——"看项目走 ChatGPT、实现走 Codex"的额度拆分——
-> 不复存在，项目在 ChatGPT 下的实际价值也会随之降低。仓库会保持可用。
-
 ## 初衷
 
 这个项目的出发点很实际：
@@ -127,6 +122,20 @@ Docker 不是完美安全边界。这个项目做的是风险收敛，不是魔�
 
 ## 快速开始
 
+### 方式一：可视化本地配置中心（新手最推荐，3 分钟跑起来）
+
+支持图形化选择项目目录、网页客户端模式（Gemini 网页经第三方扩展 `MCP-SuperAssistant` / Gemini 官方 `DevMode` / ChatGPT 远端 MCP）、安全模式与网络方式，并一键导出客户端配置与查看实时审计日志（仅监听 `127.0.0.1:8766`，永不暴露公网）：
+
+```bash
+npm install && npm run build
+npm install --prefix studio && npm run build:studio
+npm run ui
+```
+
+> 零门槛完整步骤（含零公网 Gemini 网页 `MCP-SuperAssistant` 兼容方案、远端隧道/Relay、Docker 沙箱与 FAQ 排查）请直接看：**[docs/14-快速上手与本地配置中心.md](docs/14-快速上手与本地配置中心.md)**。
+
+### 方式二：纯命令行启动
+
 安装依赖并构建：
 
 ```bash
@@ -162,7 +171,7 @@ npm run --silent bridge -- stop \
 <project-root>/.secure-mcp/
 ```
 
-这个目录里有 runtime config、Bearer token、日志、audit 记录和可选 Codex 任务状态。它已经被 `.gitignore` 忽略，并且会被文件工具视为敏感路径。
+这个目录已经被 `.gitignore` 忽略，并且会被文件工具视为敏感路径。可选的 Codex 任务队列保存在工作区之外的私有项目服务目录中。
 
 ## 接入 ChatGPT
 
@@ -309,11 +318,11 @@ npm run --silent bridge -- start \
   --codex-handoff true
 ```
 
-另开终端运行 worker：
+另开终端运行 worker，使用 bridge 启动时输出的 runtime config 路径。
 
 ```bash
 npm run --silent codex-worker -- \
-  --config /absolute/path/to/project/.secure-mcp/runtime.config.json
+  --config /path/printed/by/bridge/runtime.config.json
 ```
 
 默认 worker 命令：
@@ -379,6 +388,7 @@ npm run test:e2e
 - [docs/11-linux-server-tunnel.md](docs/11-linux-server-tunnel.md)
 - [docs/13-worker-relay.md](docs/13-worker-relay.md)
 - [docs/12-中文使用指南.md](docs/12-中文使用指南.md)
+- [docs/14-快速上手与本地配置中心.md](docs/14-快速上手与本地配置中心.md)
 
 ## 状态
 

@@ -1,8 +1,20 @@
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import fs from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
 import type { RuntimeConfig } from "../config/config.js";
-import { spawnLimited } from "../utils/childProcess.js";
+import { buildDockerTaskArgs, POLICY_LABEL, SANDBOX_LABEL, sandboxPolicyHash, TASK_LABEL } from "./dockerArgs.js";
+import {
+  assertDockerSuccess,
+  inspectContainer,
+  isDockerNotFound,
+  isOwnedContainer,
+  parseDockerContainerId,
+  removeVerifiedContainer,
+  resolveDockerClient,
+  resolveRunnableSandbox,
+  withSandboxLock,
+  type DockerClient
+} from "./dockerClient.js";
 import {
   createSandboxTask,
   readSandboxTask,
@@ -12,38 +24,13 @@ import {
   type SandboxTask
 } from "./taskStore.js";
 
-// The statements are joined with "; ", so a statement must not end in `&`:
-// bash rejects `&;` with a syntax error and the task would fail immediately.
-export const TASK_WRAPPER = [
-  "set -u",
-  "task_dir=/tmp/mcp-repobridge-tasks",
-  "mkdir -p \"$task_dir\"",
-  "pid_file=\"$task_dir/$1.pid\"",
-  "cleanup() { rm -f \"$pid_file\"; }",
-  "trap cleanup EXIT",
-  "setsid bash -lc \"$2\" & child=$!",
-  "printf '%s\\n' \"$child\" > \"$pid_file\"",
-  "wait \"$child\"",
-  "exit $?"
-].join("; ");
-
-export const TASK_TERMINATOR = [
-  "set -u",
-  "pid_file=\"/tmp/mcp-repobridge-tasks/$1.pid\"",
-  "signal=$2",
-  "case \"$signal\" in (TERM|KILL) ;; (*) exit 1;; esac",
-  "test -f \"$pid_file\" || exit 0",
-  "pid=$(cat \"$pid_file\")",
-  "case \"$pid\" in (*[!0-9]*|'') exit 1;; esac",
-  "kill -\"$signal\" -- \"-$pid\" 2>/dev/null || true"
-].join("; ");
-
 type ActiveSandboxTask = {
   child: ChildProcessWithoutNullStreams;
-  task: SandboxTask;
+  containerId: string;
+  docker: DockerClient;
   completion: Promise<SandboxTask>;
-  cancelRequested: boolean;
-  cancelReason?: string;
+  cancellation?: SandboxTask["cancellation"];
+  stopping?: Promise<void>;
 };
 
 const activeTasks = new Map<string, ActiveSandboxTask>();
@@ -58,17 +45,22 @@ export async function runSandboxCommand(
     projectTask?: SandboxTask["projectTask"];
   }
 ) {
-  const task = await createSandboxTask(config, input);
-  const active = await launchTask(config, task);
+  const { task, active, autoStarted } = await withSandboxLock(config, async () => {
+    const docker = await resolveDockerClient();
+    const sandbox = await resolveRunnableSandbox(config, docker);
+    const task = await createSandboxTask(config, input);
+    const active = await launchTask(config, docker, sandbox, task);
+    return { task, active, autoStarted: sandbox.autoStarted };
+  });
   const yieldMs = Math.min(input.yieldMs ?? config.sandbox.commandYieldMs, input.timeoutMs);
   const completed = await Promise.race([
     active.completion.then(() => true),
     delay(yieldMs).then(() => false)
   ]);
-  if (completed) return completedTaskResponse(config, await active.completion);
-  void active.completion.catch(() => undefined);
+  if (completed) return { ...await completedTaskResponse(config, await active.completion), autoStarted };
   return {
     accepted: true,
+    autoStarted,
     taskId: task.id,
     status: "running",
     nextAction: {
@@ -82,25 +74,12 @@ export async function runSandboxCommand(
 export async function sandboxTaskStatus(config: RuntimeConfig, taskId: string) {
   let task = await readSandboxTask(config, taskId);
   if (task.status === "running" && !activeTasks.has(taskId)) {
-    await terminateOrphanContainerTask(config, taskId);
-    task = {
-      ...task,
-      status: "interrupted",
-      updatedAt: new Date().toISOString(),
-      result: {
-        finishedAt: new Date().toISOString(),
-        exitCode: null,
-        signal: null,
-        timedOut: false,
-        truncated: false,
-        stdoutBytes: 0,
-        stderrBytes: 0
-      }
-    };
+    await terminateOrphanContainerTask(config, task);
+    task = finishTask(task, "interrupted");
     await writeSandboxTask(config, task);
   }
   return {
-    task,
+    task: publicTask(task),
     nextAction: task.status === "running"
       ? {
         tool: "sandbox_task_tail",
@@ -140,69 +119,76 @@ export async function sandboxTaskTail(
 
 export async function cancelSandboxTask(config: RuntimeConfig, taskId: string, reason?: string) {
   const task = await readSandboxTask(config, taskId);
-  if (task.status !== "running") return { task };
-  const active = activeTasks.get(taskId);
+  if (task.status !== "running") return { task: publicTask(task) };
   const cancellation = { requestedAt: new Date().toISOString(), reason: reason?.trim() || undefined };
-  await writeSandboxTask(config, { ...task, updatedAt: cancellation.requestedAt, cancellation });
+  const active = activeTasks.get(taskId);
   if (active) {
-    active.cancelRequested = true;
-    active.cancelReason = cancellation.reason;
-    await terminateContainerTask(config, taskId, "TERM");
-    const completed = await Promise.race([
-      active.completion.then(() => true),
-      delay(config.sandbox.taskCancelGraceMs + 1000).then(() => false)
-    ]);
-    if (!completed) {
-      await terminateContainerTask(config, taskId, "KILL");
-      active.child.kill("SIGKILL");
-    }
-    return { task: completed ? await active.completion : await readSandboxTask(config, taskId) };
+    active.cancellation ??= cancellation;
+    await stopActiveTask(config, active);
+    return { task: publicTask(await active.completion) };
   }
-  await terminateOrphanContainerTask(config, taskId);
+  await terminateOrphanContainerTask(config, task);
   const canceled: SandboxTask = {
-    ...task,
-    status: "canceled",
-    updatedAt: new Date().toISOString(),
-    cancellation,
-    result: {
-      finishedAt: new Date().toISOString(),
-      exitCode: null,
-      signal: null,
-      timedOut: false,
-      truncated: false,
-      stdoutBytes: 0,
-      stderrBytes: 0
-    }
+    ...finishTask(task, "canceled"),
+    cancellation
   };
   await writeSandboxTask(config, canceled);
-  return { task: canceled };
+  return { task: publicTask(canceled) };
 }
 
-async function launchTask(config: RuntimeConfig, task: SandboxTask): Promise<ActiveSandboxTask> {
-  const logPaths = await sandboxTaskLogPaths(config, task.id);
-  const [stdoutHandle, stderrHandle] = await Promise.all([
-    fs.open(logPaths.stdout, "a"),
-    fs.open(logPaths.stderr, "a")
-  ]);
+async function launchTask(
+  config: RuntimeConfig,
+  docker: DockerClient,
+  sandbox: Awaited<ReturnType<typeof resolveRunnableSandbox>>,
+  task: SandboxTask
+): Promise<ActiveSandboxTask> {
+  let verifiedContainerId: string | undefined;
+  let stdoutHandle: FileHandle | undefined;
+  let stderrHandle: FileHandle | undefined;
+  try {
+    const result = await docker.run(buildDockerTaskArgs(config, {
+      sandboxId: sandbox.container.Id,
+      imageId: sandbox.container.Image,
+      snapshotWorkspacePath: sandbox.snapshotWorkspacePath,
+      taskId: task.id,
+      command: task.command,
+      workdir: task.workdir
+    }));
+    assertDockerSuccess(result, "create Docker sandbox task");
+    const id = parseDockerContainerId(result.stdout);
+    const container = await inspectContainer(docker, id);
+    if (!container || !isOwnedContainer(config, container) ||
+        container.Config.Labels?.[TASK_LABEL] !== task.id ||
+        container.Config.Labels?.[SANDBOX_LABEL] !== sandbox.container.Id ||
+        container.Config.Labels?.[POLICY_LABEL] !== sandboxPolicyHash(config)) {
+      throw new Error("The created Docker sandbox task could not be verified");
+    }
+    verifiedContainerId = container.Id;
+    task = { ...task, dockerContainerId: verifiedContainerId, dockerEndpointKey: docker.endpointKey };
+    await writeSandboxTask(config, task);
+    const logs = await sandboxTaskLogPaths(config, task.id);
+    stdoutHandle = await fs.open(logs.stdout, "a");
+    stderrHandle = await fs.open(logs.stderr, "a");
+    return attachTask(config, docker, task, verifiedContainerId, stdoutHandle, stderrHandle);
+  } catch (error) {
+    await Promise.allSettled([stdoutHandle?.close(), stderrHandle?.close()]);
+    if (verifiedContainerId) await removeVerifiedContainer(docker, verifiedContainerId);
+    await writeSandboxTask(config, finishTask(task, "failed"));
+    throw error;
+  }
+}
+
+function attachTask(
+  config: RuntimeConfig,
+  docker: DockerClient,
+  task: SandboxTask,
+  containerId: string,
+  stdoutHandle: FileHandle,
+  stderrHandle: FileHandle
+): ActiveSandboxTask {
   const stdoutSink = createLogSink(stdoutHandle, config.sandbox.maxTaskLogBytes);
   const stderrSink = createLogSink(stderrHandle, config.sandbox.maxTaskLogBytes);
-  const child = spawn("docker", [
-    "exec",
-    "-i",
-    "--workdir",
-    task.workdir,
-    config.sandbox.containerName,
-    "bash",
-    "-lc",
-    TASK_WRAPPER,
-    "mcp-task-wrapper",
-    task.id,
-    task.command
-  ], {
-    shell: false,
-    env: { PATH: process.env.PATH ?? "" }
-  });
-
+  const child = docker.attach(containerId);
   let timedOut = false;
   let settled = false;
   let resolveCompletion!: (task: SandboxTask) => void;
@@ -211,13 +197,9 @@ async function launchTask(config: RuntimeConfig, task: SandboxTask): Promise<Act
     resolveCompletion = resolve;
     rejectCompletion = reject;
   });
-  const active: ActiveSandboxTask = {
-    child,
-    task,
-    completion,
-    cancelRequested: false
-  };
+  const active: ActiveSandboxTask = { child, containerId, docker, completion };
   activeTasks.set(task.id, active);
+  void completion.catch(() => undefined);
 
   child.stdout.on("data", (chunk: Buffer) => stdoutSink.append(chunk));
   child.stderr.on("data", (chunk: Buffer) => stderrSink.append(chunk));
@@ -226,12 +208,7 @@ async function launchTask(config: RuntimeConfig, task: SandboxTask): Promise<Act
 
   const timeout = setTimeout(() => {
     timedOut = true;
-    void terminateContainerTask(config, task.id, "TERM").finally(() => {
-      const killer = setTimeout(() => {
-        void terminateContainerTask(config, task.id, "KILL").finally(() => child.kill("SIGKILL"));
-      }, config.sandbox.taskCancelGraceMs);
-      killer.unref();
-    });
+    void stopActiveTask(config, active).catch(() => undefined);
   }, task.timeoutMs);
   timeout.unref();
 
@@ -241,15 +218,16 @@ async function launchTask(config: RuntimeConfig, task: SandboxTask): Promise<Act
     clearTimeout(timeout);
     try {
       if (spawnError) stderrSink.append(Buffer.from(spawnError instanceof Error ? spawnError.message : String(spawnError)));
-      await Promise.all([stdoutSink.close(), stderrSink.close()]);
-      const status = active.cancelRequested ? "canceled" : code === 0 && !timedOut ? "succeeded" : "failed";
+      const [cleanup, logs] = await Promise.allSettled([
+        Promise.resolve(active.stopping).then(() => removeVerifiedContainer(docker, containerId)),
+        Promise.all([stdoutSink.close(), stderrSink.close()])
+      ]);
+      if (cleanup.status === "rejected") throw cleanup.reason;
+      if (logs.status === "rejected") throw logs.reason;
+      const status = active.cancellation ? "canceled" : code === 0 && !timedOut ? "succeeded" : "failed";
       const finished: SandboxTask = {
-        ...task,
-        status,
-        updatedAt: new Date().toISOString(),
-        cancellation: active.cancelRequested
-          ? { requestedAt: new Date().toISOString(), reason: active.cancelReason }
-          : undefined,
+        ...finishTask(task, status),
+        cancellation: active.cancellation,
         result: {
           finishedAt: new Date().toISOString(),
           exitCode: code,
@@ -261,17 +239,80 @@ async function launchTask(config: RuntimeConfig, task: SandboxTask): Promise<Act
         }
       };
       await writeSandboxTask(config, finished);
-      activeTasks.delete(task.id);
       resolveCompletion(finished);
     } catch (error) {
-      activeTasks.delete(task.id);
       rejectCompletion(error);
+    } finally {
+      activeTasks.delete(task.id);
     }
   };
 
   child.on("error", (error) => void finalize(null, null, error));
   child.on("close", (code, signal) => void finalize(code, signal));
   return active;
+}
+
+function stopActiveTask(config: RuntimeConfig, active: ActiveSandboxTask): Promise<void> {
+  active.stopping ??= stopTaskContainer(config, active.docker, active.containerId)
+    .finally(() => { active.child.kill("SIGKILL"); });
+  return active.stopping;
+}
+
+async function terminateOrphanContainerTask(config: RuntimeConfig, task: SandboxTask): Promise<void> {
+  // Older task records have no isolated container. They cannot provide an
+  // authoritative target for cancellation.
+  if (!task.dockerContainerId) return;
+  const docker = await resolveDockerClient();
+  if (task.dockerEndpointKey !== docker.endpointKey) {
+    throw new Error("The Docker endpoint selection changed since this sandbox task started");
+  }
+  const id = parseDockerContainerId(task.dockerContainerId);
+  const container = await inspectContainer(docker, id);
+  if (!container) return;
+  if (!isOwnedContainer(config, container) || container.Config.Labels?.[TASK_LABEL] !== task.id) {
+    throw new Error("Refusing to stop an unverified Docker sandbox task");
+  }
+  await stopTaskContainer(config, docker, container.Id);
+  await removeVerifiedContainer(docker, container.Id);
+}
+
+async function stopTaskContainer(config: RuntimeConfig, docker: DockerClient, id: string): Promise<void> {
+  const graceSeconds = Math.ceil(config.sandbox.taskCancelGraceMs / 1000);
+  try {
+    const result = await docker.run(
+      ["stop", "--signal", "SIGTERM", "--time", String(graceSeconds), "--", id],
+      graceSeconds * 1000 + 5000
+    );
+    if (isDockerNotFound(result, id)) return;
+    assertDockerSuccess(result, "stop Docker sandbox task");
+  } catch {
+    // Docker owns the PID namespace and can force-remove the exact container
+    // even if the command ignores termination signals.
+    await removeVerifiedContainer(docker, id);
+  }
+}
+
+function finishTask(task: SandboxTask, status: SandboxTask["status"]): SandboxTask {
+  const now = new Date().toISOString();
+  return {
+    ...task,
+    status,
+    updatedAt: now,
+    result: {
+      finishedAt: now,
+      exitCode: null,
+      signal: null,
+      timedOut: false,
+      truncated: false,
+      stdoutBytes: 0,
+      stderrBytes: 0
+    }
+  };
+}
+
+function publicTask(task: SandboxTask): SandboxTask {
+  const { dockerContainerId: _dockerContainerId, dockerEndpointKey: _dockerEndpointKey, ...record } = task;
+  return record;
 }
 
 async function completedTaskResponse(config: RuntimeConfig, task: SandboxTask) {
@@ -287,33 +328,6 @@ async function completedTaskResponse(config: RuntimeConfig, task: SandboxTask) {
     timedOut: task.result?.timedOut ?? false,
     truncated: task.result?.truncated ?? false
   };
-}
-
-async function terminateOrphanContainerTask(config: RuntimeConfig, taskId: string): Promise<void> {
-  await terminateContainerTask(config, taskId, "TERM");
-  await delay(config.sandbox.taskCancelGraceMs);
-  await terminateContainerTask(config, taskId, "KILL");
-}
-
-async function terminateContainerTask(
-  config: RuntimeConfig,
-  taskId: string,
-  signal: "TERM" | "KILL"
-): Promise<void> {
-  await spawnLimited("docker", [
-    "exec",
-    config.sandbox.containerName,
-    "bash",
-    "-lc",
-    TASK_TERMINATOR,
-    "mcp-task-terminator",
-    taskId,
-    signal
-  ], {
-    timeoutMs: config.sandbox.taskCancelGraceMs,
-    maxOutputBytes: 4096,
-    env: { PATH: process.env.PATH ?? "" }
-  }).catch(() => undefined);
 }
 
 function createLogSink(handle: FileHandle, maxBytes: number) {

@@ -15,7 +15,7 @@
 - [ ] `tools/list` includes `sandbox_task_status`, `sandbox_task_tail`, and `sandbox_task_cancel`.
 - [ ] `tools/list` includes `workspace_bootstrap`.
 - [ ] `tools/list` includes `workspace_info`.
-- [ ] `tools/list` includes `audit_log_tail`.
+- [ ] The full `tools/list` includes `audit_log_tail` when audit logging is enabled and its path is valid. Disabled audit, unsafe paths, and the strict read-only profile omit the tool.
 - [ ] `tools/list` does not include `run_shell`.
 - [ ] `tools/list` does not include `host_exec`.
 - [ ] `tools/list` does not include `write_file`.
