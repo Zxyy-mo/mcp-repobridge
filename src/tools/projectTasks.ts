@@ -1,3 +1,4 @@
+import type { PersistOptions, WorkspaceEditService } from "../workspaceEdit/service.js";
 import type { RuntimeConfig } from "../config/config.js";
 import { auditToolCall } from "../audit/auditLog.js";
 import { PolicyError } from "../policy/errors.js";
@@ -13,7 +14,9 @@ export async function projectTaskListTool(config: RuntimeConfig) {
 
 export async function projectTaskRunTool(
   config: RuntimeConfig,
-  input: { name: string; timeoutMs?: number; yieldMs?: number }
+  input: { name: string; timeoutMs?: number; yieldMs?: number } & PersistOptions,
+  edits?: WorkspaceEditService,
+  confirmPublication?: () => Promise<void>
 ) {
   return auditToolCall(config, "project_task_run", {
     name: input.name,
@@ -26,8 +29,10 @@ export async function projectTaskRunTool(
       command: task.command,
       timeoutMs: input.timeoutMs,
       yieldMs: input.yieldMs,
+      persistPaths: input.persistPaths,
+      operationId: input.operationId,
       projectTask: { name: task.name, kind: task.kind, source: task.source }
-    });
+    }, edits, confirmPublication);
     const stdout = "stdout" in result ? result.stdout : "";
     const stderr = "stderr" in result ? result.stderr : "";
     return {

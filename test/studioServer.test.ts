@@ -1,4 +1,5 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs/promises";
 import http from "node:http";
 import net from "node:net";
@@ -124,6 +125,50 @@ describe("Local Setup Studio server & security boundaries", () => {
     expect(status).toBe(403);
   });
 
+  it("returns client errors for malformed, invalid, and oversized Studio requests", async () => {
+    const projectDir = await makeTempDir("studio-request-errors-");
+    studio = await startStudioServer({ port: 0, defaultProjectRoot: projectDir });
+    const headers = {
+      Authorization: `Bearer ${studio.bootstrapToken}`,
+      "Content-Type": "application/json",
+      "X-Studio-Request": "1"
+    };
+    const endpoint = `${studio.url}/api/environment/inspect`;
+
+    const malformed = await fetch(endpoint, { method: "POST", headers, body: "{" });
+    expect(malformed.status).toBe(400);
+    await expect(malformed.json()).resolves.toMatchObject({ error: "Invalid JSON request body." });
+
+    const invalid = await fetch(endpoint, { method: "POST", headers, body: JSON.stringify({ projectRoot: 42 }) });
+    expect(invalid.status).toBe(400);
+    await expect(invalid.json()).resolves.toMatchObject({ error: expect.stringContaining("projectRoot") });
+
+    const oversized = await fetch(endpoint, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ projectRoot: projectDir, data: "a".repeat(256 * 1024) })
+    });
+    expect(oversized.status).toBe(413);
+    await expect(oversized.json()).resolves.toMatchObject({ error: "Request body exceeds size limit." });
+  });
+
+  it("treats a malformed Studio session cookie as absent", async () => {
+    const projectDir = await makeTempDir("studio-malformed-cookie-");
+    studio = await startStudioServer({ port: 0, defaultProjectRoot: projectDir });
+    const endpoint = `${studio.url}/api/session`;
+    const headers = { Cookie: "repobridge_studio_session=expired%" };
+
+    const withoutBearer = await fetch(endpoint, { headers });
+    expect(withoutBearer.status).toBe(200);
+    await expect(withoutBearer.json()).resolves.toMatchObject({ authenticated: false });
+
+    const withBearer = await fetch(endpoint, {
+      headers: { ...headers, Authorization: `Bearer ${studio.bootstrapToken}` }
+    });
+    expect(withBearer.status).toBe(200);
+    await expect(withBearer.json()).resolves.toMatchObject({ authenticated: true });
+  });
+
   it("enforces anti-CSRF headers, same-origin checks, and cookie auth", async () => {
     const projectDir = await makeTempDir("studio-csrf-");
     studio = await startStudioServer({ port: 0, defaultProjectRoot: projectDir });
@@ -239,14 +284,16 @@ describe("Local Setup Studio server & security boundaries", () => {
     expect(lockedLink.headers.get("retry-after")).toBeTruthy();
   });
 
-  it("runs full inspect -> start -> export SuperAssistant config -> stop lifecycle", async () => {
+  it("can inspect, export and stop the same runtime after restarting Studio", async () => {
     const projectDir = await makeTempDir("studio-e2e-");
+    const registryPath = path.join(await makeTempDir("studio-reopened-registry-"), "studio-projects.json");
     await fs.writeFile(path.join(projectDir, "README.md"), "# Demo Project\n", "utf8");
-    studio = await startStudioServer({ port: 0, defaultProjectRoot: projectDir });
+    studio = await startStudioServer({ port: 0, defaultProjectRoot: projectDir, registryPath });
 
     const authHeaders = {
       Authorization: `Bearer ${studio.bootstrapToken}`,
       "Content-Type": "application/json",
+      Connection: "close",
       "X-Studio-Request": "1"
     };
 
@@ -266,13 +313,25 @@ describe("Local Setup Studio server & security boundaries", () => {
     });
     expect(startResp.status).toBe(200);
     const started = (await startResp.json()) as {
-      status: { running: boolean; token?: string; toolNames?: string[]; localMcpUrl?: string };
+      status: { running: boolean; runtimePid: number; token?: string; toolNames?: string[]; localMcpUrl?: string };
       snippets: { superAssistantStdioConfig: string; superAssistantHttpConfig: string };
     };
     expect(started.status.running).toBe(true);
     expect(started.status.token).toBeTruthy();
     expect(started.status.toolNames).toHaveLength(6);
     expect(started.snippets.superAssistantStdioConfig).toContain("--transport=stdio");
+
+    const studioPort = studio.port;
+    await studio.close();
+    studio = await startStudioServer({ port: studioPort, defaultProjectRoot: projectDir, registryPath });
+    authHeaders.Authorization = `Bearer ${studio.bootstrapToken}`;
+    const projects = await fetch(`${studio.url}/api/projects`, { headers: authHeaders });
+    expect(projects.status).toBe(200);
+    expect(await projects.json()).toMatchObject({ projects: [{
+      projectRoot: projectDir,
+      port: freePort,
+      status: { running: true, runtimePid: started.status.runtimePid }
+    }] });
 
     // Verify the live MCP server accepts stateless Gemini-origin read_file and returns file text!
     const mcpResp = await fetch(started.status.localMcpUrl!, {
@@ -329,6 +388,99 @@ describe("Local Setup Studio server & security boundaries", () => {
     expect(stopResp.status).toBe(200);
     const stoppedJson = (await stopResp.json()) as { status: { running: boolean } };
     expect(stoppedJson.status.running).toBe(false);
+  });
+
+  it("can stop a legacy workspace-local runtime after a Studio upgrade without adopting its config", async () => {
+    const projectDir = await makeTempDir("studio legacy project ");
+    const legacyDir = path.join(projectDir, ".secure-mcp");
+    const configPath = path.join(legacyDir, "runtime.config.json");
+    const port = await allocateFreePort();
+    const runtimeEntry = path.join(REPO_ROOT, "dist", "index.js");
+    const token = "legacy-test-secret";
+    const localMcpUrl = `http://127.0.0.1:${port}/mcp`;
+    const config = buildRuntimeConfig(projectDir, port, "SECURE_MCP_TOKEN", {});
+    await fs.mkdir(legacyDir, { mode: 0o700 });
+    await fs.writeFile(configPath, JSON.stringify(config), { mode: 0o600 });
+    const unrelated = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", "--", runtimeEntry, `--config=${configPath}`], {
+      stdio: "ignore"
+    });
+    const runtime = spawn(process.execPath, [runtimeEntry, `--config=${configPath}`], {
+      cwd: projectDir,
+      detached: true,
+      env: { ...process.env, SECURE_MCP_TOKEN: token },
+      stdio: ["ignore", "ignore", "ignore", "ipc"]
+    });
+    const runtimeExit = once(runtime, "exit");
+    const unrelatedExit = once(unrelated, "exit");
+    try {
+      await Promise.race([
+        once(runtime, "message"),
+        runtimeExit.then(() => { throw new Error("Legacy runtime exited before it was ready"); })
+      ]);
+      const legacyState = {
+        projectRoot: projectDir,
+        configPath,
+        tokenEnv: "SECURE_MCP_TOKEN",
+        token,
+        localMcpUrl,
+        publicMcpUrl: localMcpUrl,
+        startedAt: new Date().toISOString(),
+        runtime: { pid: unrelated.pid, stdout: "", stderr: "" },
+        tunnel: { mode: "none" }
+      };
+      const legacyStatePath = path.join(legacyDir, "bridge-state.json");
+      await fs.writeFile(legacyStatePath, JSON.stringify(legacyState), { mode: 0o600 });
+      expect(await getBridgeStatus({ projectRoot: projectDir })).toEqual({ running: false });
+      await expect(stopBridge({ projectRoot: projectDir })).rejects.toThrow("No bridge state found");
+      expect(unrelated.exitCode).toBeNull();
+
+      legacyState.runtime.pid = runtime.pid;
+      await fs.writeFile(legacyStatePath, JSON.stringify(legacyState));
+      studio = await startStudioServer({ port: 0, defaultProjectRoot: projectDir });
+      const headers = {
+        Authorization: `Bearer ${studio.bootstrapToken}`,
+        "Content-Type": "application/json",
+        "X-Studio-Request": "1"
+      };
+      const statusResp = await fetch(`${studio.url}/api/bridge/status?includeSecrets=1`, { headers });
+      expect(statusResp.status).toBe(200);
+      const { status } = await statusResp.json();
+      expect(status).toMatchObject({ running: true, legacyBridge: true, runtimePid: runtime.pid });
+      expect(status).not.toHaveProperty("token");
+      expect(status).not.toHaveProperty("configPath");
+      const legacyExport = await fetch(`${studio.url}/api/snippets/export`, {
+        method: "POST", headers, body: JSON.stringify({ projectRoot: projectDir, target: "superassistant-http" })
+      });
+      expect(legacyExport.status).toBe(409);
+
+      const startBody = JSON.stringify({ projectRoot: projectDir, port, restartIfRunning: true });
+      const blocked = await fetch(`${studio.url}/api/bridge/start`, { method: "POST", headers, body: startBody });
+      expect(blocked.status).toBe(500);
+      expect(await blocked.json()).toMatchObject({ error: expect.stringContaining("请先停止旧版服务") });
+      expect(runtime.exitCode).toBeNull();
+
+      const stopped = await fetch(`${studio.url}/api/bridge/stop`, {
+        method: "POST", headers, body: JSON.stringify({ projectRoot: projectDir })
+      });
+      expect(stopped.status).toBe(200);
+      expect(await stopped.json()).toMatchObject({
+        status: { running: false },
+        stopped: [{ pid: runtime.pid, stopped: true, exited: true }]
+      });
+
+      activeBridgeRoots.push(projectDir);
+      const replacement = await fetch(`${studio.url}/api/bridge/start`, { method: "POST", headers, body: startBody });
+      expect(replacement.status).toBe(200);
+      expect(await replacement.json()).toMatchObject({ status: {
+        running: true,
+        configPath: resolveStatePaths({ projectRoot: projectDir }).configPath,
+        localMcpUrl
+      } });
+    } finally {
+      runtime.kill();
+      unrelated.kill();
+      await Promise.all([runtimeExit, unrelatedExit]);
+    }
   });
 
   it("preserves allowlist policy during credential rotation", async () => {
@@ -1407,6 +1559,48 @@ describe("Local Setup Studio server & security boundaries", () => {
       expect(liveStatus.running).toBe(true);
       expect(liveStatus.tunnelRunning).toBe(true);
       expect(liveStatus.relayAttached).toBe(true);
+
+      // Simulate a prior release leaving the connector pairing in the workspace.
+      const paths = resolveStatePaths({ projectRoot: projectDir });
+      const legacyDir = path.join(projectDir, ".secure-mcp");
+      await stopBridge({ projectRoot: projectDir });
+      await fs.mkdir(legacyDir, { mode: 0o700 });
+      const stoppedState = JSON.parse(await fs.readFile(paths.statePath, "utf8"));
+      stoppedState.configPath = path.join(legacyDir, "runtime.config.json");
+      await fs.writeFile(path.join(legacyDir, "bridge-state.json"), JSON.stringify(stoppedState), { mode: 0o600 });
+      await fs.unlink(paths.statePath);
+      const legacyRelayPath = path.join(legacyDir, "relay-state.json");
+      await fs.rename(paths.relayStatePath, legacyRelayPath);
+      const savedPairing = await fs.readFile(legacyRelayPath, "utf8");
+      const restartBody = JSON.stringify({
+        projectRoot: projectDir,
+        clientPreset: "gemini-devmode",
+        safetyMode: "read-only-strict",
+        tunnel: "worker-relay",
+        port: bridgePort,
+        relayBaseUrl: fakeRelayUrl,
+        relayConnectorId: "gemini-proj",
+        relayAdminToken: "test-relay-admin-secret",
+        approveRelayBaseUrl: true
+      });
+      const beforeRecovery = adminRequests.length;
+      await fs.writeFile(legacyRelayPath, JSON.stringify({ ...JSON.parse(savedPairing), pairingSecret: "stale-pairing" }));
+      const rejected = await fetch(`${studio.url}/api/bridge/start`, { method: "POST", headers, body: restartBody });
+      expect(rejected.status).toBe(500);
+      expect(await rejected.json()).toMatchObject({ error: expect.stringContaining("HTTP 401") });
+      await expect(fs.stat(paths.relayStatePath)).rejects.toMatchObject({ code: "ENOENT" });
+
+      await fs.writeFile(legacyRelayPath, savedPairing);
+      const recovered = await fetch(`${studio.url}/api/bridge/start`, { method: "POST", headers, body: restartBody });
+      expect(recovered.status).toBe(200);
+      expect(await recovered.json()).toMatchObject({ status: {
+        running: true,
+        relayAttached: true,
+        relayConnectorId: "gemini-proj",
+        relayAuthMode: "oauth"
+      } });
+      expect(JSON.parse(await fs.readFile(paths.relayStatePath, "utf8"))).toMatchObject(JSON.parse(savedPairing));
+      expect(adminRequests.slice(beforeRecovery).map(({ method }) => method)).toEqual(["GET", "GET"]);
 
       // Switching OAuth -> Bearer via Studio restart persists the rotated pairingSecret & new authGeneration (P1-2)
       const switchResp = await fetch(`${studio.url}/api/bridge/start`, {

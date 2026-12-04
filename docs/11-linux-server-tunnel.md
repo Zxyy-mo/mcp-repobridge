@@ -39,7 +39,7 @@ Minimum practical requirements:
 
 - Linux VM or VPS with outbound HTTPS access.
 - Docker Engine available to the runtime user.
-- Node.js 22 or newer.
+- A patched Node.js 22 (22.18 or later), 24, or 26 release.
 - npm.
 - Git.
 - Optional: `cloudflared` when using Cloudflare Quick Tunnel.
@@ -54,7 +54,7 @@ On the Linux server:
 ```bash
 git clone <your-mcp-repobridge-repo-url>
 cd mcp-repobridge
-npm install
+npm ci
 npm test
 npm run build
 docker build -f docker/Dockerfile.sandbox -t secure-mcp-sandbox:latest docker

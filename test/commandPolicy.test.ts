@@ -30,4 +30,13 @@ describe("command policy", () => {
     expect(() => validateCommand("npm test\ncurl http://evil.com", options)).toThrow(/allowlist/);
     expect(() => validateCommand("npm test `whoami`", options)).toThrow(/allowlist/);
   });
+
+  it.each(["echo hello > output.txt", "echo hello >> output.txt", "cat < input.txt"])(
+    "rejects redirection in allowlist mode for %s",
+    (command) => {
+      expect(() => validateCommand(command, { mode: "allowlist", allowedCommands: ["echo", "cat"] }))
+        .toThrow(/redirection/);
+      expect(() => validateCommand(command)).not.toThrow();
+    }
+  );
 });

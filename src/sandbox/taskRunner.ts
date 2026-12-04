@@ -1,3 +1,8 @@
+import { createHash, randomUUID } from "node:crypto";
+import { StructuredToolError } from "../policy/errors.js";
+import { isMissingFile } from "../utils/safeFile.js";
+import type { WorkspaceEditService } from "../workspaceEdit/service.js";
+import { prepareDirectEditSnapshot, removeWorkspaceSnapshot } from "./workspaceSnapshot.js";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import fs from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
@@ -31,6 +36,18 @@ type ActiveSandboxTask = {
   completion: Promise<SandboxTask>;
   cancellation?: SandboxTask["cancellation"];
   stopping?: Promise<void>;
+  publishing?: boolean;
+};
+
+type DirectCommand = {
+  edits: WorkspaceEditService;
+  paths?: string[];
+  operationId?: string;
+  confirmPublication?: () => Promise<void>;
+};
+
+type PreparedDirectCommand = DirectCommand & {
+  snapshot: Awaited<ReturnType<typeof prepareDirectEditSnapshot>>;
 };
 
 const activeTasks = new Map<string, ActiveSandboxTask>();
@@ -43,15 +60,44 @@ export async function runSandboxCommand(
     timeoutMs: number;
     yieldMs?: number;
     projectTask?: SandboxTask["projectTask"];
+    direct?: DirectCommand;
   }
 ) {
   const { task, active, autoStarted } = await withSandboxLock(config, async () => {
+    const direct = input.direct;
+    const id = direct?.operationId ? "sandbox_edit_" + createHash("sha256").update(direct.operationId).digest("hex") : undefined;
+    const publishFingerprint = id ? createHash("sha256").update(JSON.stringify({
+      command: input.command, workdir: input.workdir, timeoutMs: input.timeoutMs, paths: direct?.paths
+    })).digest("hex") : undefined;
+    if (id) {
+      const saved = await readSandboxTask(config, id).catch((error) => {
+        if (isMissingFile(error)) return undefined;
+        throw error;
+      });
+      if (saved) {
+        if (saved.publishFingerprint !== publishFingerprint) throw new StructuredToolError({
+          code: "EDIT_ID_REUSED", category: "validation", message: "operationId already names a different command."
+        });
+        const active = activeTasks.get(id);
+        return { task: active ? saved : (await sandboxTaskStatus(config, id)).task, active, autoStarted: false };
+      }
+    }
     const docker = await resolveDockerClient();
     const sandbox = await resolveRunnableSandbox(config, docker);
-    const task = await createSandboxTask(config, input);
-    const active = await launchTask(config, docker, sandbox, task);
-    return { task, active, autoStarted: sandbox.autoStarted };
+    const prepared = direct ? { ...direct, snapshot: await prepareDirectEditSnapshot(config, direct.edits, direct.paths) } : undefined;
+    try {
+      const task = await createSandboxTask(config, {
+        ...input, id, publishFingerprint, snapshotPath: prepared?.snapshot.workspacePath,
+        snapshotId: prepared ? randomUUID() : undefined
+      });
+      const active = await launchTask(config, docker, sandbox, task, prepared);
+      return { task, active, autoStarted: sandbox.autoStarted };
+    } catch (error) {
+      if (prepared) await removeWorkspaceSnapshot(prepared.snapshot.workspacePath).catch(() => undefined);
+      throw error;
+    }
   });
+  if (!active) return { ...await completedTaskResponse(config, task), autoStarted };
   const yieldMs = Math.min(input.yieldMs ?? config.sandbox.commandYieldMs, input.timeoutMs);
   const completed = await Promise.race([
     active.completion.then(() => true),
@@ -62,6 +108,7 @@ export async function runSandboxCommand(
     accepted: true,
     autoStarted,
     taskId: task.id,
+    snapshotId: task.snapshotId,
     status: "running",
     nextAction: {
       tool: "sandbox_task_status",
@@ -75,6 +122,7 @@ export async function sandboxTaskStatus(config: RuntimeConfig, taskId: string) {
   let task = await readSandboxTask(config, taskId);
   if (task.status === "running" && !activeTasks.has(taskId)) {
     await terminateOrphanContainerTask(config, task);
+    if (task.snapshotPath) await removeWorkspaceSnapshot(task.snapshotPath);
     task = finishTask(task, "interrupted");
     await writeSandboxTask(config, task);
   }
@@ -123,11 +171,13 @@ export async function cancelSandboxTask(config: RuntimeConfig, taskId: string, r
   const cancellation = { requestedAt: new Date().toISOString(), reason: reason?.trim() || undefined };
   const active = activeTasks.get(taskId);
   if (active) {
+    if (active.publishing) return { task: publicTask(await active.completion) };
     active.cancellation ??= cancellation;
     await stopActiveTask(config, active);
     return { task: publicTask(await active.completion) };
   }
   await terminateOrphanContainerTask(config, task);
+  if (task.snapshotPath) await removeWorkspaceSnapshot(task.snapshotPath);
   const canceled: SandboxTask = {
     ...finishTask(task, "canceled"),
     cancellation
@@ -140,7 +190,8 @@ async function launchTask(
   config: RuntimeConfig,
   docker: DockerClient,
   sandbox: Awaited<ReturnType<typeof resolveRunnableSandbox>>,
-  task: SandboxTask
+  task: SandboxTask,
+  direct?: PreparedDirectCommand
 ): Promise<ActiveSandboxTask> {
   let verifiedContainerId: string | undefined;
   let stdoutHandle: FileHandle | undefined;
@@ -149,7 +200,7 @@ async function launchTask(
     const result = await docker.run(buildDockerTaskArgs(config, {
       sandboxId: sandbox.container.Id,
       imageId: sandbox.container.Image,
-      snapshotWorkspacePath: sandbox.snapshotWorkspacePath,
+      snapshotWorkspacePath: direct?.snapshot.workspacePath ?? sandbox.snapshotWorkspacePath,
       taskId: task.id,
       command: task.command,
       workdir: task.workdir
@@ -169,7 +220,7 @@ async function launchTask(
     const logs = await sandboxTaskLogPaths(config, task.id);
     stdoutHandle = await fs.open(logs.stdout, "a");
     stderrHandle = await fs.open(logs.stderr, "a");
-    return attachTask(config, docker, task, verifiedContainerId, stdoutHandle, stderrHandle);
+    return attachTask(config, docker, task, verifiedContainerId, stdoutHandle, stderrHandle, direct);
   } catch (error) {
     await Promise.allSettled([stdoutHandle?.close(), stderrHandle?.close()]);
     if (verifiedContainerId) await removeVerifiedContainer(docker, verifiedContainerId);
@@ -184,7 +235,8 @@ function attachTask(
   task: SandboxTask,
   containerId: string,
   stdoutHandle: FileHandle,
-  stderrHandle: FileHandle
+  stderrHandle: FileHandle,
+  direct?: PreparedDirectCommand
 ): ActiveSandboxTask {
   const stdoutSink = createLogSink(stdoutHandle, config.sandbox.maxTaskLogBytes);
   const stderrSink = createLogSink(stderrHandle, config.sandbox.maxTaskLogBytes);
@@ -225,8 +277,29 @@ function attachTask(
       if (cleanup.status === "rejected") throw cleanup.reason;
       if (logs.status === "rejected") throw logs.reason;
       const status = active.cancellation ? "canceled" : code === 0 && !timedOut ? "succeeded" : "failed";
+      let writeback: SandboxTask["writeback"];
+      if (direct?.operationId && direct.paths) {
+        if (status === "succeeded" && !active.cancellation) {
+          active.publishing = true;
+          try {
+            direct.edits.assertOpen();
+            await direct.confirmPublication?.();
+            const receipt = await direct.edits.mutate({
+              action: "publish_snapshot", operationId: direct.operationId,
+              fingerprint: "command:" + task.publishFingerprint, snapshot: direct.snapshot.workspacePath,
+              paths: direct.paths, baseline: direct.snapshot.baseline
+            });
+            writeback = { status: "saved", receipt };
+          } catch (error) {
+            writeback = { status: "failed", message: error instanceof Error ? error.message : "Unable to save command output" };
+          }
+        } else {
+          writeback = { status: "discarded", message: "The command did not finish successfully." };
+        }
+      }
       const finished: SandboxTask = {
         ...finishTask(task, status),
+        writeback,
         cancellation: active.cancellation,
         result: {
           finishedAt: new Date().toISOString(),
@@ -243,6 +316,7 @@ function attachTask(
     } catch (error) {
       rejectCompletion(error);
     } finally {
+      if (direct) await removeWorkspaceSnapshot(direct.snapshot.workspacePath).catch(() => undefined);
       activeTasks.delete(task.id);
     }
   };
@@ -311,7 +385,8 @@ function finishTask(task: SandboxTask, status: SandboxTask["status"]): SandboxTa
 }
 
 function publicTask(task: SandboxTask): SandboxTask {
-  const { dockerContainerId: _dockerContainerId, dockerEndpointKey: _dockerEndpointKey, ...record } = task;
+  const { dockerContainerId: _dockerContainerId, dockerEndpointKey: _dockerEndpointKey, snapshotPath: _snapshotPath,
+    publishFingerprint: _publishFingerprint, ...record } = task;
   return record;
 }
 
@@ -321,6 +396,8 @@ async function completedTaskResponse(config: RuntimeConfig, task: SandboxTask) {
     accepted: false,
     taskId: task.id,
     status: task.status,
+    snapshotId: task.snapshotId,
+    writeback: task.writeback,
     code: task.result?.exitCode ?? null,
     signal: task.result?.signal ?? null,
     stdout: logs.stdout.content,

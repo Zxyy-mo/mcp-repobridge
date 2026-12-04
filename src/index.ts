@@ -17,6 +17,11 @@ async function main() {
     : loadedConfig;
   const running = await createMcpServer(config);
   if (running) {
+    if (config.safetyMode === "workspace-direct-edit") {
+      const stop = () => void running.close().then(() => process.exit(0), () => process.exit(1));
+      process.once("SIGTERM", stop);
+      process.once("SIGINT", stop);
+    }
     console.error(`mcp-repobridge listening on ${running.url}`);
     process.send?.({ type: "mcp-runtime-ready", url: running.url });
   }

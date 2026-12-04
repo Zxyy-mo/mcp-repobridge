@@ -1,5 +1,8 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { enforceSafetyMode, type RuntimeConfig } from "../config/config.js";
+import { proxyAwareFetch } from "../net/envProxy.js";
+import { StructuredToolError } from "../policy/errors.js";
 import { resolveAuditLogPath } from "../audit/auditLog.js";
 import { secretEquals } from "../utils/secretEquals.js";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
@@ -37,7 +40,9 @@ import {
 } from "../tools/index.js";
 import { LOCAL_RELAY_AUTH_HEADER } from "../relay/runnerClient.js";
 import { createRelayJwtVerifier, type RelayJwtVerifier } from "./jwtVerifier.js";
+import { persistSandboxSchema, WorkspaceEditService, workspaceEditSchema } from "../workspaceEdit/service.js";
 import { safeToolCall } from "./toolEnvelope.js";
+import { readJsonRequestBody, RequestBodyError } from "./requestBody.js";
 
 export const BASE_REGISTERED_TOOL_NAMES = [
   "read_file",
@@ -107,7 +112,7 @@ function shouldRegisterBaseTool(config: RuntimeConfig, toolName: (typeof BASE_RE
   if (config.server.toolProfile === "full") {
     return true;
   }
-  return COMPACT_BASE_TOOL_SET.has(toolName);
+  return COMPACT_BASE_TOOL_SET.has(toolName) || (config.safetyMode === "workspace-direct-edit" && toolName === "sandbox_task_cancel");
 }
 
 export function registeredToolNamesForConfig(input: RuntimeConfig): string[] {
@@ -115,11 +120,14 @@ export function registeredToolNamesForConfig(input: RuntimeConfig): string[] {
   const baseTools = BASE_REGISTERED_TOOL_NAMES.filter((toolName) => shouldRegisterBaseTool(config, toolName));
   return [
     ...baseTools,
+    ...(config.safetyMode === "workspace-direct-edit" ? ["workspace_edit"] : []),
     ...(config.extensions.enabled ? EXTENSION_TOOL_NAMES : []),
     ...(config.extensions.enabled && config.extensions.hostMcpEnabled ? HOST_MCP_TOOL_NAMES : []),
     ...(config.codexHandoff.enabled ? CODEX_HANDOFF_TOOL_NAMES : [])
   ];
 }
+
+const commandPublicationCheck = new AsyncLocalStorage<(() => Promise<void>) | undefined>();
 
 const MAX_HTTP_BODY_BYTES = 1024 * 1024;
 
@@ -137,30 +145,34 @@ type HttpMcpSession = {
 
 export async function createMcpServer(config: RuntimeConfig): Promise<void | RunningHttpMcpServer> {
   if (config.server.transport === "stdio") {
-    const server = createRegisteredMcpServer(config);
+    const edits = config.safetyMode === "workspace-direct-edit" ? new WorkspaceEditService(config.workspace.root, config.workspace.directEditIdentity) : undefined;
+    await edits?.recover();
+    const server = createRegisteredMcpServer(config, edits);
     await server.connect(new StdioServerTransport());
     return;
   }
   return startHttpMcpServer(config);
 }
 
-export function createRegisteredMcpServer(config: RuntimeConfig): McpServer {
+export function createRegisteredMcpServer(config: RuntimeConfig, edits?: WorkspaceEditService): McpServer {
   const server = new McpServer(
     {
       name: "mcp-repobridge",
-      version: "0.2.0"
+      version: "0.3.0"
     },
     {
       instructions: [
-        "Expose only read-only workspace file tools and Docker-only command execution.",
-        "Do not provide host shell, host write/edit tools, or arbitrary Docker controls.",
+        ...(config.safetyMode === "workspace-direct-edit"
+          ? ["Use workspace_edit with read_file SHA-256 versions to apply changes to this project. Commands run in an isolated Docker copy of the latest files. Files saved through workspace_edit are visible on the host immediately."]
+          : ["Expose read-only workspace file tools and Docker-only command execution."]),
+        "Commands never execute in a host shell.",
         "When explicitly enabled, extension tools may read configured Skill instructions or call allowlisted tools on trusted, statically configured host MCP servers.",
         "When enabled, Codex handoff tools may queue local Codex work but do not execute it inside the MCP request."
       ].join(" ")
     }
   );
 
-  registerSecureTools(server, config);
+  registerSecureTools(server, config, edits);
   return server;
 }
 
@@ -174,6 +186,8 @@ export async function startHttpMcpServer(input: RuntimeConfig): Promise<RunningH
     config.server.authMode === "relay-jwt" && config.server.relayJwt
       ? createRelayJwtVerifier(config.server.relayJwt)
       : undefined;
+  const edits = config.safetyMode === "workspace-direct-edit" ? new WorkspaceEditService(config.workspace.root, config.workspace.directEditIdentity) : undefined;
+  await edits?.recover();
   const sessions = new Map<string, HttpMcpSession>();
   const httpServer = http.createServer(async (req, res) => {
     try {
@@ -203,7 +217,7 @@ export async function startHttpMcpServer(input: RuntimeConfig): Promise<RunningH
       }
       await pruneExpiredSessions(sessions, config.server.sessionTtlMs);
 
-      const parsedBody = req.method === "POST" ? await readJsonBody(req) : undefined;
+      const parsedBody = req.method === "POST" ? await readJsonRequestBody(req, MAX_HTTP_BODY_BYTES) : undefined;
       const sessionId = req.headers["mcp-session-id"];
       const sessionIdValue = Array.isArray(sessionId) ? sessionId[0] : sessionId;
       const initializeRequest = req.method === "POST" && isInitializeRequest(parsedBody);
@@ -214,7 +228,8 @@ export async function startHttpMcpServer(input: RuntimeConfig): Promise<RunningH
           sendMethodNotAllowed(res, "POST, OPTIONS", "Method not allowed in stateless session mode");
           return;
         }
-        await handleStatelessMcpRequest(config, req, res, parsedBody);
+        await commandPublicationCheck.run(authOutcome.confirmPublication, () =>
+          handleStatelessMcpRequest(config, req, res, parsedBody, edits));
         return;
       }
 
@@ -254,9 +269,10 @@ export async function startHttpMcpServer(input: RuntimeConfig): Promise<RunningH
           const closedSessionId = transport?.sessionId;
           if (closedSessionId) sessions.delete(closedSessionId);
         };
-        await createRegisteredMcpServer(config).connect(transport);
+        await createRegisteredMcpServer(config, edits).connect(transport);
       } else if (sessionMode === "auto" && req.method === "POST") {
-        await handleStatelessMcpRequest(config, req, res, parsedBody);
+        await commandPublicationCheck.run(authOutcome.confirmPublication, () =>
+          handleStatelessMcpRequest(config, req, res, parsedBody, edits));
         return;
       } else if (sessionMode === "auto" && req.method === "GET") {
         sendMethodNotAllowed(res, "POST, OPTIONS", "Standalone SSE GET stream requires an active MCP session");
@@ -266,10 +282,17 @@ export async function startHttpMcpServer(input: RuntimeConfig): Promise<RunningH
         return;
       }
 
-      await transport.handleRequest(req, res, parsedBody);
+      const readyTransport = transport;
+      await commandPublicationCheck.run(authOutcome.confirmPublication, () =>
+        readyTransport.handleRequest(req, res, parsedBody));
     } catch (error) {
       if (!res.headersSent) {
-        sendJsonRpcError(res, 500, -32603, error instanceof Error ? error.message : String(error));
+        if (error instanceof RequestBodyError) {
+          if (error.status === 413) res.setHeader("Connection", "close");
+          sendJsonRpcError(res, error.status, error.status === 400 ? -32700 : -32000, error.message);
+        } else {
+          sendJsonRpcError(res, 500, -32603, error instanceof Error ? error.message : String(error));
+        }
       } else {
         res.end();
       }
@@ -287,6 +310,7 @@ export async function startHttpMcpServer(input: RuntimeConfig): Promise<RunningH
   return {
     url: `http://${config.server.host}:${addressPort(httpServer)}/mcp`,
     close: async () => {
+      await edits?.close();
       for (const session of sessions.values()) {
         await session.transport.close();
       }
@@ -296,6 +320,9 @@ export async function startHttpMcpServer(input: RuntimeConfig): Promise<RunningH
           if (error) reject(error);
           else resolve();
         });
+        // The write service is already closed. Lingering HTTP requests should
+        // not hold the old runtime open during a permission change.
+        if (edits) httpServer.closeAllConnections();
       });
     }
   };
@@ -305,12 +332,13 @@ async function handleStatelessMcpRequest(
   config: RuntimeConfig,
   req: IncomingMessage,
   res: ServerResponse,
-  parsedBody: unknown
+  parsedBody: unknown,
+  edits?: WorkspaceEditService
 ): Promise<void> {
   const transport = new StreamableHTTPServerTransport({
     sessionIdGenerator: undefined
   });
-  const server = createRegisteredMcpServer(config);
+  const server = createRegisteredMcpServer(config, edits);
   res.once("close", () => {
     void transport.close().catch(() => undefined);
   });
@@ -318,14 +346,27 @@ async function handleStatelessMcpRequest(
   await transport.handleRequest(req, res, parsedBody);
 }
 
-export function registerSecureTools(server: McpServer, input: RuntimeConfig): void {
+export function registerSecureTools(server: McpServer, input: RuntimeConfig, providedEdits?: WorkspaceEditService): void {
   const config = enforceSafetyMode(input);
   const registeredTools = new Set(registeredToolNamesForConfig(config));
   const toolOptions = {
     resultMode: config.server.toolResultMode,
     registeredTools
   };
-  const invokeTool = (tool: string, call: () => Promise<unknown>) => safeToolCall(tool, call, toolOptions);
+  const edits = providedEdits ?? (config.safetyMode === "workspace-direct-edit" ? new WorkspaceEditService(config.workspace.root, config.workspace.directEditIdentity) : undefined);
+  const invokeTool = (tool: string, call: () => Promise<unknown>) => safeToolCall(tool, () => {
+    edits?.assertOpen();
+    return call();
+  }, toolOptions);
+
+  if (edits) {
+    server.registerTool("workspace_edit", {
+      title: "Apply workspace edits",
+      description: "Immediately apply a batch of local file edits. Use relative paths and read_file SHA-256 revisions. Reuse operationId when retrying the same request. Each oldText must match exactly once.",
+      inputSchema: workspaceEditSchema,
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false }
+    }, async (edit) => invokeTool("workspace_edit", () => edits.edit(config, edit)));
+  }
   const registerBase = (name: (typeof BASE_REGISTERED_TOOL_NAMES)[number], registerFn: () => void): void => {
     if (registeredTools.has(name)) {
       registerFn();
@@ -433,7 +474,8 @@ export function registerSecureTools(server: McpServer, input: RuntimeConfig): vo
       inputSchema: {
         name: z.string().min(1).max(200),
         timeoutMs: z.number().int().positive().optional(),
-        yieldMs: z.number().int().positive().optional()
+        yieldMs: z.number().int().positive().optional(),
+        ...(edits ? persistSandboxSchema : {})
       },
       annotations: {
         readOnlyHint: false,
@@ -442,19 +484,22 @@ export function registerSecureTools(server: McpServer, input: RuntimeConfig): vo
         openWorldHint: false
       }
     },
-    async (input) => invokeTool("project_task_run", () => projectTaskRunTool(config, input))
+    async (input) => invokeTool("project_task_run", () => projectTaskRunTool(config, input, edits, commandPublicationCheck.getStore()))
   ));
 
   registerBase("exec_container", () => server.registerTool(
     "exec_container",
     {
       title: "Execute in Docker sandbox",
-      description: "Run a command in an isolated Docker task container with the configured sandbox workspace.",
+      description: edits
+        ? "Run a command against a fresh workspace snapshot. Supply persistPaths and operationId to save selected files or directories from a successful command."
+        : "Run a command in an isolated Docker task container with the configured sandbox workspace.",
       inputSchema: {
         command: z.string().min(1),
         workdir: z.string().min(1).optional(),
         timeoutMs: z.number().int().positive().optional(),
-        yieldMs: z.number().int().positive().optional()
+        yieldMs: z.number().int().positive().optional(),
+        ...(edits ? persistSandboxSchema : {})
       },
       annotations: {
         readOnlyHint: false,
@@ -463,7 +508,7 @@ export function registerSecureTools(server: McpServer, input: RuntimeConfig): vo
         openWorldHint: false
       }
     },
-    async (input) => invokeTool("exec_container", () => execContainerTool(config, input))
+    async (input) => invokeTool("exec_container", () => execContainerTool(config, input, edits, commandPublicationCheck.getStore()))
   ));
 
   registerBase("sandbox_task_status", () => server.registerTool(
@@ -804,7 +849,7 @@ function applyCorsHeaders(req: IncomingMessage, res: ServerResponse, allowedOrig
 }
 
 type HttpAuthResult =
-  | { ok: true; grantId?: string }
+  | { ok: true; grantId?: string; confirmPublication?: () => Promise<void> }
   | { ok: false; status: 401 | 403; error: string; wwwAuthenticate?: string };
 
 async function authenticateHttpRequest(
@@ -865,7 +910,31 @@ async function authenticateHttpRequest(
       })
     };
   }
-  return { ok: true, grantId: verified.claims.gid };
+  return {
+    ok: true,
+    grantId: verified.claims.gid,
+    confirmPublication: config.safetyMode === "workspace-direct-edit" && relayJwt
+      ? () => confirmRelayPublication(relayJwt.expectedAudience, bearerToken, verified.claims.exp)
+      : undefined
+  };
+}
+
+async function confirmRelayPublication(audience: string, token: string, expiresAt: number): Promise<void> {
+  const url = new URL(audience);
+  if (url.protocol === "https:" && Date.now() < expiresAt * 1000) {
+    const confirmed = await proxyAwareFetch(url, {
+      method: "HEAD",
+      headers: { Authorization: `Bearer ${token}` },
+      redirect: "manual",
+      signal: AbortSignal.timeout(5000)
+    }).then((response) => response.status === 204 && response.headers.get("X-RepoBridge-Grant-Active") === "1",
+      () => false);
+    if (confirmed && Date.now() < expiresAt * 1000) return;
+  }
+  throw new StructuredToolError({
+    code: "EDIT_GRANT_UNAVAILABLE", category: "permission",
+    message: "The Relay could not confirm an active authorization for saving command output."
+  });
 }
 
 function buildBearerChallenge(options: {
@@ -934,21 +1003,6 @@ function sendMethodNotAllowed(res: ServerResponse, allow: string, message: strin
     allow
   });
   res.end(JSON.stringify({ error: message }));
-}
-
-async function readJsonBody(req: IncomingMessage): Promise<unknown> {
-  const chunks: Buffer[] = [];
-  let totalBytes = 0;
-  for await (const chunk of req) {
-    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    totalBytes += buffer.length;
-    if (totalBytes > MAX_HTTP_BODY_BYTES) {
-      throw new Error("HTTP request body exceeds limit");
-    }
-    chunks.push(buffer);
-  }
-  if (chunks.length === 0) return undefined;
-  return JSON.parse(Buffer.concat(chunks).toString("utf8"));
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {

@@ -492,7 +492,7 @@ export function AddProjectWizardModal({
       {step === 2 && (
         <fieldset className="relative space-y-2.5">
           <legend className="text-xs text-muted-foreground mb-2">
-            所有模式默认均不允许宿主机写文件或直接运行宿主机 Shell：
+            选择授权给此项目 MCP 客户端的权限
           </legend>
           {SAFETY_MODES.map((mode) => {
             const selected = safetyMode === mode.id;
@@ -521,6 +521,14 @@ export function AddProjectWizardModal({
               </label>
             );
           })}
+          {safetyMode === "workspace-direct-edit" && (
+            <div className="space-y-1 text-xs text-muted-foreground">
+              <p className="break-all">可写目录 <code>{inspection?.projectRoot ?? projectRoot}</code></p>
+              {inspection?.directEditAvailable === false && (
+                <p>当前目录无法启用直改。请确认本机有 Python 3，且项目目录独立于运行中的 RepoBridge 安装。</p>
+              )}
+            </div>
+          )}
         </fieldset>
       )}
 

@@ -48,3 +48,20 @@ Review and pin every configured MCP server as a trusted host dependency.
 ## Reporting security issues
 
 Until this project has a published disclosure process, report privately to the maintainer.
+
+## Direct workspace edit
+
+`workspace-direct-edit` grants project-authorized MCP clients immediate file
+write access to the configured workspace. The local write boundary uses
+descriptor-relative operations and checks the workspace directory identity.
+Git metadata, secret-like paths, symbolic links, files with multiple hard links,
+nested mounts and special files are excluded. A private change journal outside
+the project records recovery data. The active mode suppresses the host MCP
+execution and local handoff tools.
+
+Commands run in an offline, filtered, task-specific Docker copy. Selected
+outputs from successful commands use the same writer and file revision checks.
+Switching the project out of this mode prevents pending command outputs from
+being published. The on-disk journal provides crash recovery. Local software
+that independently reads or executes modified source, including file watchers,
+continues to run with its own permissions.

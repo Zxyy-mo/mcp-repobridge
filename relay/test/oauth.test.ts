@@ -493,6 +493,30 @@ describe("OAuth enrollment and browser consent", () => {
     expect((await consent(id, auth)).status).toBe(303);
   });
 
+  it("enforces the shared consent budget for newly registered clients and allows console recovery", async () => {
+    const first = uid();
+    const second = uid();
+    await provision(first, "oauth");
+    await provision(second, "oauth");
+    const pending = await begin(first, await register(first));
+    const registry = env.REGISTRY.get(env.REGISTRY.idFromName("registry"));
+    await runInDurableObject(registry, (_instance, state) => {
+      state.storage.sql.exec(`INSERT INTO oauth_consent_password_state (id, failure_count, expires_at) VALUES (1, 9, ?)
+        ON CONFLICT(id) DO UPDATE SET failure_count = excluded.failure_count, expires_at = excluded.expires_at`, Date.now() + 300_000);
+    });
+
+    const limited = await consent(first, pending, "approve", "incorrect");
+    expect(limited.status).toBe(429);
+    expect(Number(limited.headers.get("Retry-After"))).toBeGreaterThan(0);
+
+    const client = await register(second);
+    const denied = await consent(second, await begin(second, client), "deny", "");
+    expect(new URL(denied.headers.get("Location") ?? "").searchParams.get("error")).toBe("access_denied");
+    expect((await consent(second, await begin(second, client))).status).toBe(429);
+    expect((await admin("/admin/session", "POST", { password: PASSWORD })).status).toBe(200);
+    expect(await approve(second, client)).toBeTruthy();
+  });
+
   it("validates bounded DCR metadata and evicts only clients without live authorization state", async () => {
     const id = uid();
     await provision(id, "oauth");
@@ -736,6 +760,23 @@ describe("OAuth token and grant lifecycle", () => {
     expect(recreated.authGeneration).not.toBe(original.authGeneration);
     expect((await edge(id, tokens.access_token)).status).toBe(401);
     expect((await register(id)).client_id).toBeTruthy();
+  });
+
+  it("confirms active grants for deferred publication without a runner", async () => {
+    const id = uid();
+    await provision(id, "oauth");
+    const client = await register(id);
+    const tokens = await exchange(id, client, await approve(id, client));
+    const check = () => call(`/mcp/${id}`, {
+      method: "HEAD", headers: { Authorization: `Bearer ${tokens.access_token}` }
+    });
+    const active = await check();
+    expect(active.status).toBe(204);
+    expect(active.headers.get("X-RepoBridge-Grant-Active")).toBe("1");
+    await revoke(id, client, tokens.refresh_token);
+    const revoked = await check();
+    expect(revoked.status).toBe(401);
+    expect(revoked.headers.get("X-RepoBridge-Grant-Active")).toBeNull();
   });
 
   it("revokes using either token only for the authenticated client and returns success for unknown tokens", async () => {

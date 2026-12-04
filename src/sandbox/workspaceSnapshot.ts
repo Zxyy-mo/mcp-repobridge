@@ -2,8 +2,9 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { constants } from "node:fs";
+import type { WorkspaceEditService } from "../workspaceEdit/service.js";
 import type { RuntimeConfig } from "../config/config.js";
-import { isSecretLikeRelativePath } from "../policy/pathPolicy.js";
+import { isDirectEditProtected, isSecretLikeRelativePath } from "../policy/pathPolicy.js";
 import { openRegularFile } from "../utils/safeFile.js";
 
 const SNAPSHOT_BASE_NAME = "mcp-repobridge-sandboxes";
@@ -54,6 +55,26 @@ export async function prepareWorkspaceSnapshot(config: RuntimeConfig): Promise<P
     return { root: snapshotRoot, workspacePath, summary };
   } catch (error) {
     await fs.rm(snapshotRoot, { recursive: true, force: true }).catch(() => undefined);
+    throw error;
+  }
+}
+
+export async function prepareDirectEditSnapshot(
+  config: RuntimeConfig, edits: WorkspaceEditService, paths: string[] = []
+) {
+  const snapshotBase = await ensureSnapshotBase();
+  if (isSubpath(edits.root, snapshotBase)) throw new Error("Sandbox snapshot base must stay outside the workspace");
+  const root = await fs.mkdtemp(path.join(snapshotBase, "snapshot-"));
+  const workspacePath = path.join(root, "workspace");
+  try {
+    await makeWritableDirectory(workspacePath);
+    const { baseline } = await edits.call<{ baseline: Record<string, string> }>({
+      action: "snapshot", snapshot: workspacePath, paths,
+      maxEntries: config.sandbox.maxSnapshotFiles, maxBytes: config.sandbox.maxSnapshotBytes
+    });
+    return { workspacePath, baseline };
+  } catch (error) {
+    await fs.rm(root, { recursive: true, force: true });
     throw error;
   }
 }
@@ -161,6 +182,10 @@ async function copyDirectory(
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
       throw error;
+    }
+    if (config.safetyMode === "workspace-direct-edit" && (isDirectEditProtected(relativePath) || stat.isSymbolicLink())) {
+      summary.specialEntriesSkipped += 1;
+      continue;
     }
     if (config.policy.denySecretsRead && isSecretLikeRelativePath(relativePath, stat.isDirectory() ? "directory" : "file")) {
       summary.sensitiveEntriesSkipped += 1;

@@ -1,8 +1,4 @@
-// The installed @cloudflare/vitest-pool-workers version exposes the newer
-// cloudflareTest() Vite plugin API (defineWorkersConfig/poolOptions.workers
-// from the docs is not exported by this version) - verified against
-// node_modules/@cloudflare/vitest-pool-workers/dist/pool/index.d.mts.
-import { cloudflareTest } from "@cloudflare/vitest-pool-workers";
+import { cloudflareTest } from "@cloudflare/vitest-plugin";
 import { defineConfig } from "vitest/config";
 
 export default defineConfig({

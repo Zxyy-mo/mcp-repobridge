@@ -28,13 +28,15 @@ export async function readFileRange(
 ) {
   const target = await resolveWorkspacePath(config.workspace.root, input.path, {
     denySecretsRead: config.policy.denySecretsRead,
+      directEdit: config.safetyMode === "workspace-direct-edit",
+    followSymlinks: config.safetyMode === "workspace-direct-edit" ? false : undefined,
     entryType: "file"
   });
   const offset = input.offset ?? 0;
   if (offset < 0) {
     throw new Error("offset must be non-negative");
   }
-  const handle = await openRegularFile(target);
+  const handle = await openRegularFile(target, config.safetyMode === "workspace-direct-edit" ? { root: config.workspace.root, singleLink: true } : {});
   try {
     const stat = await handle.stat();
     if (!stat.isFile()) {

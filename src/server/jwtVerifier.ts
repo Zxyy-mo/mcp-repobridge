@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import { proxyAwareFetch } from "../net/envProxy.js";
+import { readBoundedResponseBytes } from "../net/boundedResponse.js";
 
 export type PublicEcJwk = {
   kty: "EC";
@@ -342,6 +343,7 @@ async function fetchJwksKeys(jwksUrl: string, fetchFn: typeof fetch): Promise<Ma
       signal: controller.signal
     });
     if (!response.ok) {
+      void response.body?.cancel().catch(() => undefined);
       throw new Error(`JWKS endpoint returned HTTP ${response.status}`);
     }
     const rawBytes = await readBoundedResponseBytes(response, MAX_JWKS_BODY_BYTES);
@@ -375,29 +377,6 @@ async function fetchJwksKeys(jwksUrl: string, fetchFn: typeof fetch): Promise<Ma
   } finally {
     clearTimeout(timer);
   }
-}
-
-async function readBoundedResponseBytes(response: Response, maxBytes: number): Promise<Buffer> {
-  if (!response.body) {
-    return Buffer.from(await response.arrayBuffer());
-  }
-  const reader = response.body.getReader();
-  const chunks: Buffer[] = [];
-  let total = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > maxBytes) {
-        throw new Error(`JWKS response exceeds ${maxBytes} byte limit.`);
-      }
-      chunks.push(Buffer.from(value));
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  return Buffer.concat(chunks, total);
 }
 
 function parsePublicEcJwk(value: unknown): PublicEcJwk | null {

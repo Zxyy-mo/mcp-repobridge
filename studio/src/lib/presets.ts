@@ -106,6 +106,14 @@ export const SAFETY_MODES: Array<{
     badge: "异步派发",
     badgeVariant: "info",
     description: "网页端调研完后可把改动任务写入异步队列，交由本地 Codex / CLI Worker 在带漂移检测的环境下实现。"
+  },
+  {
+    id: "workspace-direct-edit",
+    title: "工作区直改（云端模型）",
+    shortLabel: "工作区直改",
+    badge: "直接写入",
+    badgeVariant: "warning",
+    description: "允许此项目已授权的 MCP 客户端直接创建、修改、移动和删除项目文件。改动保存到本机，无需逐次确认。"
   }
 ];
 

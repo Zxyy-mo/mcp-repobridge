@@ -141,3 +141,13 @@ only: it does not change how MCP requests are authenticated, and it defers
 Origin/bearer-token enforcement entirely to this runtime. Its own document
 covers the additional secrets it introduces (a relay admin token and a
 per-connector pairing secret) and their blast radius.
+
+## Optional direct workspace edits
+
+The local operator enables `workspace-direct-edit` for a project. An authorized
+MCP caller can then change project content within that root. The writer uses file
+revisions, rejects links, protected paths, nested mounts and special files, and
+records the batch outside the project. Shell commands still run against an
+offline Docker copy and publish explicitly selected successful outputs through
+the same writer. The boundary covers RepoBridge operations. Separately running
+local applications can react to files changing using their existing permissions.

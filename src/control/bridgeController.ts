@@ -8,12 +8,16 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { z } from "zod";
-import { ConfigSchema, SafetyModeSchema, type RuntimeConfig } from "../config/config.js";
+import { ConfigSchema, enforceSafetyMode, SafetyModeSchema, type RuntimeConfig } from "../config/config.js";
+import { readBoundedResponseBytes } from "../net/boundedResponse.js";
 import { formatNetworkError, proxyAwareFetch } from "../net/envProxy.js";
 import { defaultSandboxContainerName } from "../sandbox/dockerArgs.js";
+import { WorkspaceEditService } from "../workspaceEdit/service.js";
 import { registeredToolNamesForConfig } from "../server/mcpServer.js";
 import { readAuditLogTail, readLastFileLines } from "../tools/auditLogTail.js";
-import { ensureSafeDirectory, openRegularFile, readBoundedFile } from "../utils/safeFile.js";
+import { isInside } from "../codexHandoff/privateState.js";
+import { acquireProcessLock } from "../utils/processLock.js";
+import { ensureSafeDirectory, isMissingFile, openRegularFile, readBoundedFile } from "../utils/safeFile.js";
 import { projectServiceStatePath } from "../utils/serviceState.js";
 import { CLIENT_PRESET_SETTINGS } from "./clientPresetSettings.js";
 
@@ -93,6 +97,8 @@ const BridgeStateSchema = z.object({
 
 const projectLifecycleLocks = new Map<string, Promise<void>>();
 
+type BridgeLocation = Pick<BridgeStartOptions, "projectRoot" | "stateDir" | "config">;
+
 export type ClientPreset =
   | "gemini-superassistant"
   | "gemini-devmode"
@@ -102,7 +108,8 @@ export type ClientPreset =
 export type SafetyMode =
   | "read-only-sandbox"
   | "read-only-strict"
-  | "sandbox-plus-handoff";
+  | "sandbox-plus-handoff"
+  | "workspace-direct-edit";
 
 export type TunnelMode = "none" | "local" | "external" | "cloudflare" | "worker-relay";
 export type RelayAuthMode = "bearer" | "oauth";
@@ -228,6 +235,7 @@ export type RelayConnectorState = {
 type RelayStartupPlan = {
   connector: RelayConnectorState;
   commit?: () => Promise<RelayConnectorState>;
+  persistAfterAttach?: true;
 };
 
 export type TunnelState = {
@@ -300,6 +308,7 @@ export type BridgeConfigSummary = {
 
 export type BridgeStatusSnapshot = {
   running: boolean;
+  legacyBridge?: true;
   runtimePid?: number;
   tunnelRunning?: boolean;
   tunnelPid?: number;
@@ -368,7 +377,7 @@ function childEnv(options: BridgeStartOptions, extra: Record<string, string>): N
   return env;
 }
 
-export function resolveStatePaths(options: Pick<BridgeStartOptions, "projectRoot" | "stateDir" | "config">): {
+export function resolveStatePaths(options: BridgeLocation): {
   projectRoot: string;
   stateDir: string;
   statePath: string;
@@ -409,6 +418,10 @@ export function applyPresetDefaults(options: BridgeStartOptions): BridgeStartOpt
   } else if (safetyMode === "read-only-sandbox") {
     merged.allowExec ??= true;
     merged.codexHandoff ??= false;
+  } else if (safetyMode === "workspace-direct-edit") {
+    merged.allowExec ??= true;
+    merged.codexHandoff = false;
+    merged.hostMcpEnabled = false;
   } else if (safetyMode === "sandbox-plus-handoff") {
     merged.allowExec ??= true;
     merged.codexHandoff ??= true;
@@ -553,16 +566,8 @@ export function buildRuntimeConfig(
       cancellationPollIntervalMs: Number(options.codexCancellationPollIntervalMs ?? base?.codexHandoff.cancellationPollIntervalMs ?? 1000),
       cancellationGraceMs: Number(options.codexCancellationGraceMs ?? base?.codexHandoff.cancellationGraceMs ?? 2000),
       failOnContextDrift: parseBool(options.codexFailOnContextDrift, base?.codexHandoff.failOnContextDrift ?? true),
-      codexCommand: options.codexCommand ?? base?.codexHandoff.codexCommand ?? "codex",
-      codexArgs: splitList(options.codexArgs) ?? base?.codexHandoff.codexArgs ?? [
-        "exec",
-        "--sandbox",
-        "workspace-write",
-        "--ask-for-approval",
-        "never",
-        "--json",
-        "-"
-      ],
+      codexCommand: options.codexCommand ?? base?.codexHandoff.codexCommand,
+      codexArgs: splitList(options.codexArgs) ?? base?.codexHandoff.codexArgs,
       allowedEnvKeys: splitList(options.codexAllowedEnvKeys) ?? base?.codexHandoff.allowedEnvKeys ?? [
         "PATH",
         "HOME",
@@ -595,7 +600,8 @@ export function buildRuntimeConfig(
     }
   };
 
-  return ConfigSchema.parse(candidate);
+  const config = ConfigSchema.parse(candidate);
+  return config.safetyMode === "workspace-direct-edit" ? enforceSafetyMode(config) : config;
 }
 
 async function resolveLockKey(stateDir: string): Promise<string> {
@@ -611,93 +617,16 @@ async function resolveLockKey(stateDir: string): Promise<string> {
   }
 }
 
-async function resolveCrossProcessLockDir(): Promise<string> {
+async function acquireCrossProcessLock(lockKey: string): Promise<() => void> {
   const explicit = process.env.MCP_REPOBRIDGE_LOCK_DIR?.trim();
-  const candidates = explicit
-    ? [explicit]
-    : process.env.VITEST
-      ? [path.join(os.tmpdir(), "mcp-repobridge-vitest-locks")]
-      : [
-          path.join(os.homedir(), ".mcp-repobridge", "locks"),
-          path.join(os.tmpdir(), "mcp-repobridge-locks")
-        ];
-
-  let lastError: unknown;
-  for (const dir of candidates) {
-    try {
-      await fs.mkdir(dir, { recursive: true, mode: 0o700 });
-      if (process.platform !== "win32") {
-        await fs.chmod(dir, 0o700).catch(() => undefined);
-      }
-      return dir;
-    } catch (error) {
-      lastError = error;
-    }
-  }
-  throw lastError instanceof Error ? lastError : new Error("Failed to initialize cross-process lock directory.");
-}
-
-async function acquireCrossProcessLock(lockKey: string, timeoutMs = 15000): Promise<() => Promise<void>> {
-  const lockDir = await resolveCrossProcessLockDir();
+  const configuredDir = explicit ? path.resolve(explicit) : undefined;
+  const lockDir = configuredDir
+    ? canonicalizeSystemPath(configuredDir)
+    : process.env.VITEST && process.getuid
+      ? path.join(await fs.realpath(os.tmpdir()), `mcp-repobridge-vitest-locks-${process.getuid()}`)
+      : path.join(await fs.realpath(os.homedir()), ".mcp-repobridge", "locks");
   const hash = createHash("sha256").update(lockKey).digest("hex").slice(0, 24);
-  const lockFile = path.join(lockDir, `${hash}.lock`);
-  const nonce = randomBytes(8).toString("hex");
-  const payload = JSON.stringify({ pid: process.pid, nonce, createdAt: Date.now(), lockKey });
-  const deadline = Date.now() + timeoutMs;
-  const noFollowFlag = fsSync.constants.O_NOFOLLOW ?? 0;
-
-  while (Date.now() < deadline) {
-    try {
-      const handle = await fs.open(
-        lockFile,
-        fsSync.constants.O_WRONLY | fsSync.constants.O_CREAT | fsSync.constants.O_EXCL | noFollowFlag,
-        0o600
-      );
-      try {
-        await handle.writeFile(payload, "utf8");
-      } finally {
-        await handle.close();
-      }
-      return async () => {
-        try {
-          const current = await fs.readFile(lockFile, "utf8");
-          if (current.includes(`"nonce":"${nonce}"`)) {
-            await fs.unlink(lockFile).catch(() => undefined);
-          }
-        } catch {
-          // Already removed.
-        }
-      };
-    } catch (error) {
-      const err = error as NodeJS.ErrnoException;
-      if (err.code !== "EEXIST") {
-        throw error;
-      }
-      // Check if existing lock belongs to a dead or stale process before retrying.
-      let shouldReclaim = false;
-      try {
-        const raw = await fs.readFile(lockFile, "utf8");
-        const parsed = JSON.parse(raw) as { pid?: number; createdAt?: number };
-        const holderPid = typeof parsed.pid === "number" ? parsed.pid : undefined;
-        const createdAt = typeof parsed.createdAt === "number" ? parsed.createdAt : 0;
-        const ageMs = Date.now() - createdAt;
-        if ((holderPid && !isProcessRunning(holderPid)) || ageMs > 60_000) {
-          shouldReclaim = true;
-        }
-      } catch {
-        const stat = await fs.lstat(lockFile).catch(() => undefined);
-        if (stat && Date.now() - stat.mtimeMs > 5_000) {
-          shouldReclaim = true;
-        }
-      }
-      if (shouldReclaim) {
-        await fs.unlink(lockFile).catch(() => undefined);
-        continue;
-      }
-      await sleep(50);
-    }
-  }
-  throw new Error(`Timed out waiting for project lifecycle lock (${lockKey}).`);
+  return acquireProcessLock(path.join(lockDir, `${hash}.sqlite`), 15_000);
 }
 
 async function withProjectLock<T>(stateDir: string, task: () => Promise<T>): Promise<T> {
@@ -711,17 +640,18 @@ async function withProjectLock<T>(stateDir: string, task: () => Promise<T>): Pro
   projectLifecycleLocks.set(lockKey, chained);
 
   await previous.catch(() => undefined);
-  let releaseFileLock: (() => Promise<void>) | undefined;
+  let releaseFileLock: (() => void) | undefined;
   try {
     releaseFileLock = await acquireCrossProcessLock(lockKey);
     return await task();
   } finally {
-    if (releaseFileLock) {
-      await releaseFileLock().catch(() => undefined);
-    }
-    releaseCurrent();
-    if (projectLifecycleLocks.get(lockKey) === chained) {
-      projectLifecycleLocks.delete(lockKey);
+    try {
+      releaseFileLock?.();
+    } finally {
+      releaseCurrent();
+      if (projectLifecycleLocks.get(lockKey) === chained) {
+        projectLifecycleLocks.delete(lockKey);
+      }
     }
   }
 }
@@ -742,14 +672,18 @@ async function resolveExternalStatePath(projectRoot: string, target: string): Pr
   const realRoot = await fs.realpath(projectRoot);
   if (!(await fs.stat(realRoot)).isDirectory()) throw new Error(`Invalid project directory: ${projectRoot}`);
   const resolved = path.resolve(target);
-  // macOS exposes /var and /tmp through system-managed aliases.
-  const canonical = process.platform === "darwin" && /^\/(tmp|var)(\/|$)/.test(resolved)
-    ? `/private${resolved}`
-    : resolved;
+  const canonical = canonicalizeSystemPath(resolved);
   if (isPathInside(path.resolve(projectRoot), resolved) || isPathInside(realRoot, canonical)) {
     throw new Error("Bridge state and generated runtime configuration must be outside the project workspace.");
   }
   return canonical;
+}
+
+function canonicalizeSystemPath(resolved: string): string {
+  // macOS exposes /var and /tmp through system-managed aliases.
+  return process.platform === "darwin" && /^\/(tmp|var)(\/|$)/.test(resolved)
+    ? `/private${resolved}`
+    : resolved;
 }
 
 async function assertPrivateStateDirectory(dir: string): Promise<void> {
@@ -969,7 +903,8 @@ async function preflightStartOptions(
       authGeneration: existingRelay?.authGeneration ?? "preflight-gen"
     };
   }
-  buildRuntimeConfig(projectRoot, port, tokenEnv, { ...options, extensionConfig }, dryRunRelayConnector);
+  const preflightConfig = buildRuntimeConfig(projectRoot, port, tokenEnv, { ...options, extensionConfig }, dryRunRelayConnector);
+  bindDirectEditWorkspace(preflightConfig, options, runtimeEntry);
 
   if (tunnelMode === "worker-relay") {
     const relayPlan = await prepareRelayConnector(options, realStateDir);
@@ -980,7 +915,10 @@ async function preflightStartOptions(
 
 export async function startBridge(rawOptions: BridgeStartOptions): Promise<BridgeState> {
   const { stateDir } = resolveStatePaths(rawOptions);
-  return withProjectLock(stateDir, () => startBridgeUnlocked(rawOptions));
+  return withProjectLock(stateDir, async () => {
+    await assertNoLegacyBridge(rawOptions);
+    return startBridgeUnlocked(rawOptions);
+  });
 }
 
 export async function restartBridge(rawOptions: BridgeStartOptions): Promise<BridgeState> {
@@ -1009,6 +947,7 @@ export async function restartBridge(rawOptions: BridgeStartOptions): Promise<Bri
         "Cannot safely restart running bridge because its existing runtime.config.json is missing or invalid. Stop the bridge first."
       );
     }
+    if (!isRunning) await assertNoLegacyBridge(rawOptions);
 
     // Only preserve existing runtime.config.json when an operator-launched bridge
     // is already verified running for this project — never inherit untrusted
@@ -1039,7 +978,8 @@ export async function restartBridge(rawOptions: BridgeStartOptions): Promise<Bri
 
     const previous = isRunning && existingState && ownership ? { state: existingState, ownership } : undefined;
     if (previous) {
-      await stopRequiredProcess(previous.state.runtime.pid, "previous Bridge runtime");
+      await stopRequiredProcess(previous.state.runtime.pid, "previous Bridge runtime", () =>
+        isManagedRuntimeRunning(previous.state, previous.ownership));
     }
     let remoteCommitted = false;
     let previousTunnelStopped = false;
@@ -1049,7 +989,8 @@ export async function restartBridge(rawOptions: BridgeStartOptions): Promise<Bri
         onRelayCommit: () => { remoteCommitted = true; },
         beforeStartingTunnel: async () => {
           if (previous && await isManagedTunnelRunning(previous.state, previous.ownership)) {
-            await stopRequiredProcess(previous.state.tunnel.pid!, "previous Bridge tunnel");
+            await stopRequiredProcess(previous.state.tunnel.pid!, "previous Bridge tunnel", () =>
+              isManagedTunnelRunning(previous.state, previous.ownership));
             previousTunnelStopped = true;
           }
         }
@@ -1095,9 +1036,19 @@ export async function restartBridge(rawOptions: BridgeStartOptions): Promise<Bri
   });
 }
 
-async function stopRequiredProcess(pid: number, description: string): Promise<void> {
-  if (!isProcessRunning(pid)) return;
-  if (!stopProcess(pid) || !await waitForExit(pid, 3000)) {
+function bindDirectEditWorkspace(config: RuntimeConfig, options: BridgeStartOptions, runtimeEntry: string) {
+  if (config.safetyMode !== "workspace-direct-edit") return;
+  const edits = new WorkspaceEditService(config.workspace.root, options.baseConfig?.workspace.directEditIdentity);
+  const trustedFiles = [runtimeEntry, options.extensionsConfig].filter((candidate): candidate is string => Boolean(candidate));
+  if (trustedFiles.some((candidate) => isInside(edits.root, fsSync.realpathSync(candidate)))) {
+    throw new Error("Direct editing requires the runtime entry and extension configuration outside the workspace");
+  }
+  config.workspace.directEditIdentity = edits.identity;
+}
+
+async function stopRequiredProcess(pid: number, description: string, verify: () => Promise<boolean>): Promise<void> {
+  const { exited } = await stopVerifiedProcess(pid, verify);
+  if (!exited) {
     throw new Error(`Could not stop ${description} (PID ${pid}).`);
   }
 }
@@ -1150,12 +1101,13 @@ async function startBridgeUnlocked(
     ? await loadExtensionConfig(path.resolve(options.extensionsConfig))
     : options.extensionConfigValue;
   const config = buildRuntimeConfig(projectRoot, port, tokenEnv, { ...options, extensionConfig }, relayConnector);
+  bindDirectEditWorkspace(config, options, runtimeEntry);
   const serializedConfig = JSON.stringify(config, null, 2);
   await writePrivateFileAtomic(configDir, path.basename(configPath), serializedConfig);
 
   const outPath = path.join(realStateDir, "runtime.out.log");
   const errPath = path.join(realStateDir, "runtime.err.log");
-  const runtime = spawnDetachedWithLogs(
+  const runtime = await spawnDetachedWithLogs(
     process.execPath,
     [runtimeEntry, `--config=${configPath}`],
     {
@@ -1167,13 +1119,12 @@ async function startBridgeUnlocked(
     true
   );
 
-  let tunnel: TunnelState;
-  let localMcpUrl: string;
+  const children = [runtime];
   try {
     const listening = new URL(await waitForRuntimeReady(runtime));
-    if (!runtime.pid || !isProcessRunning(runtime.pid)) throw new Error("Bridge runtime exited during startup.");
+    if (!isLiveChild(runtime)) throw new Error("Bridge runtime exited during startup.");
     if (port !== 0 && Number(listening.port) !== port) throw new Error("Bridge runtime bound an unexpected port.");
-    localMcpUrl = `http://127.0.0.1:${listening.port}/mcp`;
+    const localMcpUrl = `http://127.0.0.1:${listening.port}/mcp`;
     if (port === 0) {
       config.server.port = Number(listening.port);
       await writePrivateFileAtomic(configDir, path.basename(configPath), JSON.stringify(config, null, 2));
@@ -1184,51 +1135,62 @@ async function startBridgeUnlocked(
       await writePrivateFileAtomic(realStateDir, "relay-state.json", JSON.stringify(relayConnector, null, 2));
     }
     await startup.beforeStartingTunnel?.();
-    tunnel = startup.reuseTunnel ?? await startTunnel(options, localMcpUrl, realStateDir, {
+    const tunnel = startup.reuseTunnel ?? await startTunnel(options, localMcpUrl, realStateDir, {
       projectRoot,
       configPath,
       relayConnector,
+      requireRelayAttach: relayPlan?.persistAfterAttach,
+      children,
       tokenEnv,
       token
     });
-  } catch (error) {
-    if (runtime.pid && isProcessRunning(runtime.pid)) {
-      stopProcess(runtime.pid);
-      await waitForExit(runtime.pid, 3000);
+    if (relayPlan?.persistAfterAttach) {
+      await writePrivateFileAtomic(realStateDir, "relay-state.json", JSON.stringify(relayPlan.connector, null, 2));
     }
+    if (children.some((child) => !isLiveChild(child))) {
+      throw new Error("A Bridge process exited before startup completed.");
+    }
+    const publicMcpUrl = tunnel.publicMcpUrl
+      ?? (tunnel.publicBaseUrl ? `${tunnel.publicBaseUrl.replace(/\/+$/, "")}/mcp` : localMcpUrl);
+    const state: BridgeState = {
+      startedAt: new Date().toISOString(),
+      projectRoot,
+      configPath,
+      tokenEnv,
+      token,
+      localMcpUrl,
+      publicMcpUrl,
+      clientPreset: options.clientPreset,
+      safetyMode: options.safetyMode,
+      codexHandoffEnabled: config.codexHandoff.enabled,
+      extensionsEnabled: config.extensions.enabled,
+      hostMcpEnabled: config.extensions.hostMcpEnabled,
+      codexWorkerCommand: config.codexHandoff.enabled
+        ? `npm run --silent codex-worker -- --config ${configPath}`
+        : undefined,
+      runtime: {
+        pid: runtime.pid,
+        entry: runtimeEntry,
+        stdout: outPath,
+        stderr: errPath
+      },
+      tunnel
+    };
+    await writePrivateFileAtomic(realStateDir, "bridge-state.json", JSON.stringify(state, null, 2));
+    for (const child of children) child.unref();
+    return state;
+  } catch (error) {
+    const cleanup = await Promise.allSettled(children.map(async (child) => {
+      if (!await stopStartedChild(child)) throw new Error(`PID ${child.pid} did not exit`);
+    }));
+    const failures = cleanup.flatMap((result) => result.status === "rejected" ? [String(result.reason)] : []);
     const tail = await tailTextIfExists(errPath, 20);
-    throw new Error(`${error instanceof Error ? error.message : String(error)}${tail ? `\n${tail}` : ""}`, { cause: error });
+    const cleanupDetails = failures.length ? `\nBridge cleanup failed: ${failures.join(", ")}` : "";
+    throw new Error(
+      `${error instanceof Error ? error.message : String(error)}${cleanupDetails}${tail ? `\n${tail}` : ""}`,
+      { cause: error }
+    );
   }
-
-  runtime.unref();
-  const publicMcpUrl = tunnel.publicMcpUrl
-    ?? (tunnel.publicBaseUrl ? `${tunnel.publicBaseUrl.replace(/\/+$/, "")}/mcp` : localMcpUrl);
-  const state: BridgeState = {
-    startedAt: new Date().toISOString(),
-    projectRoot,
-    configPath,
-    tokenEnv,
-    token,
-    localMcpUrl,
-    publicMcpUrl,
-    clientPreset: options.clientPreset,
-    safetyMode: options.safetyMode,
-    codexHandoffEnabled: config.codexHandoff.enabled,
-    extensionsEnabled: config.extensions.enabled,
-    hostMcpEnabled: config.extensions.hostMcpEnabled,
-    codexWorkerCommand: config.codexHandoff.enabled
-      ? `npm run --silent codex-worker -- --config ${configPath}`
-      : undefined,
-    runtime: {
-      pid: runtime.pid,
-      entry: runtimeEntry,
-      stdout: outPath,
-      stderr: errPath
-    },
-    tunnel
-  };
-  await writePrivateFileAtomic(realStateDir, "bridge-state.json", JSON.stringify(state, null, 2));
-  return state;
 }
 
 async function waitForRuntimeReady(runtime: ChildProcess): Promise<string> {
@@ -1256,40 +1218,35 @@ async function waitForRuntimeReady(runtime: ChildProcess): Promise<string> {
 }
 
 export async function stopBridge(
-  options: Pick<BridgeStartOptions, "projectRoot" | "stateDir" | "config">
+  options: BridgeLocation
 ): Promise<{ stopped: StoppedProcessRecord[] }> {
   const { stateDir } = resolveStatePaths(options);
   return withProjectLock(stateDir, () => stopBridgeUnlocked(options));
 }
 
 async function stopBridgeUnlocked(
-  options: Pick<BridgeStartOptions, "projectRoot" | "stateDir" | "config">
+  options: BridgeLocation
 ): Promise<{ stopped: StoppedProcessRecord[] }> {
   const { projectRoot, stateDir } = resolveStatePaths(options);
   const realStateDir = await resolveExistingSafeStateDir(projectRoot, stateDir);
-  if (!realStateDir) {
-    throw new Error("No bridge state found.");
-  }
-  const statePath = path.join(realStateDir, "bridge-state.json");
-  const state = await readBridgeStateIfExists(statePath);
-  if (!state) {
-    throw new Error("No bridge state found.");
-  }
   const ownership: ProcessOwnership = {
     projectRoot,
-    stateDir: realStateDir,
+    stateDir: realStateDir ?? stateDir,
     explicitConfigPath: options.config ? path.resolve(options.config) : undefined
   };
+  const state = realStateDir
+    ? await readBridgeStateIfExists(path.join(realStateDir, "bridge-state.json"))
+    : undefined;
+  if (!state || (!await isManagedRuntimeRunning(state, ownership) && !await isManagedTunnelRunning(state, ownership))) {
+    const legacyProcesses = await findLegacyBridgeProcesses(options);
+    if (legacyProcesses.length) return { stopped: await stopLegacyBridge(legacyProcesses) };
+  }
+  if (!state || !realStateDir) throw new Error("No bridge state found.");
   const stopped: StoppedProcessRecord[] = [];
   if (state.tunnel?.pid) {
     if (await isManagedTunnelRunning(state, ownership)) {
-      const signaled = stopProcess(state.tunnel.pid);
-      stopped.push({
-        kind: "tunnel",
-        pid: state.tunnel.pid,
-        stopped: signaled,
-        exited: signaled ? await waitForExit(state.tunnel.pid, 3000) : true
-      });
+      const result = await stopVerifiedProcess(state.tunnel.pid, () => isManagedTunnelRunning(state, ownership));
+      stopped.push({ kind: "tunnel", pid: state.tunnel.pid, ...result });
     } else if (isProcessRunning(state.tunnel.pid)) {
       stopped.push({
         kind: "tunnel",
@@ -1309,13 +1266,8 @@ async function stopBridgeUnlocked(
   }
   if (state.runtime?.pid) {
     if (await isManagedRuntimeRunning(state, ownership)) {
-      const signaled = stopProcess(state.runtime.pid);
-      stopped.push({
-        kind: "runtime",
-        pid: state.runtime.pid,
-        stopped: signaled,
-        exited: signaled ? await waitForExit(state.runtime.pid, 3000) : true
-      });
+      const result = await stopVerifiedProcess(state.runtime.pid, () => isManagedRuntimeRunning(state, ownership));
+      stopped.push({ kind: "runtime", pid: state.runtime.pid, ...result });
     } else if (isProcessRunning(state.runtime.pid)) {
       stopped.push({
         kind: "runtime",
@@ -1340,27 +1292,22 @@ async function stopBridgeUnlocked(
 }
 
 export async function getBridgeStatus(
-  options: Pick<BridgeStartOptions, "projectRoot" | "stateDir" | "config"> & { includeSecret?: boolean }
+  options: BridgeLocation & { includeSecret?: boolean }
 ): Promise<BridgeStatusSnapshot> {
   const { projectRoot, stateDir } = resolveStatePaths(options);
   const safeStateDir = await resolveExistingSafeStateDir(projectRoot, stateDir);
   if (!safeStateDir) {
-    return { running: false };
+    return (await getLegacyBridgeStatus(options)) ?? { running: false };
   }
   const explicitConfigPath = options.config ? path.resolve(options.config) : undefined;
   const statePath = path.join(safeStateDir, "bridge-state.json");
   const state = await readBridgeStateIfExists(statePath);
+  if (!state) {
+    return (await getLegacyBridgeStatus(options)) ?? { running: false };
+  }
   const managedConfig = await readManagedConfig(projectRoot, safeStateDir, state, explicitConfigPath);
   const candidateConfigPath = managedConfig?.configPath;
   const loadedConfig = managedConfig?.config;
-  if (!state) {
-    return {
-      running: false,
-      configPath: loadedConfig ? candidateConfigPath : undefined,
-      toolNames: loadedConfig ? registeredToolNamesForConfig(loadedConfig) : undefined,
-      configSummary: loadedConfig ? summarizeConfig(loadedConfig) : undefined
-    };
-  }
   const ownership: ProcessOwnership = {
     projectRoot,
     stateDir: safeStateDir,
@@ -1368,7 +1315,7 @@ export async function getBridgeStatus(
   };
   const verifiedOwnership = await verifyStateOwnership(state, ownership);
   if (!verifiedOwnership.ok) {
-    return {
+    return (await getLegacyBridgeStatus(options)) ?? {
       running: false,
       configPath: loadedConfig ? candidateConfigPath : undefined,
       toolNames: loadedConfig ? registeredToolNamesForConfig(loadedConfig) : undefined,
@@ -1379,6 +1326,10 @@ export async function getBridgeStatus(
     isManagedRuntimeRunning(state, ownership),
     isManagedTunnelRunning(state, ownership)
   ]);
+  if (!running && !tunnelRunning) {
+    const legacyStatus = await getLegacyBridgeStatus(options);
+    if (legacyStatus) return legacyStatus;
+  }
   const relayAttachment =
     state.tunnel?.mode === "worker-relay" && tunnelRunning
       ? await inspectRelayRunnerAttachment(safeStateDir, state.tunnel.connectorId)
@@ -1647,32 +1598,25 @@ async function inspectGitRepo(projectRoot: string): Promise<{ isGitRepo: boolean
   // Pure filesystem metadata inspection: never spawn `git` inside an untrusted
   // repository because git commands can trigger repo-configured filters/hooks.
   try {
-    const gitPath = path.join(projectRoot, ".git");
+    const root = await fs.realpath(projectRoot);
+    const gitPath = path.join(root, ".git");
     const gitStat = await fs.lstat(gitPath);
-    if (gitStat.isSymbolicLink()) {
-      return { isGitRepo: false };
-    }
-    let gitDir: string | undefined;
-    if (gitStat.isDirectory()) {
-      gitDir = gitPath;
-    } else if (gitStat.isFile()) {
-      const content = (await fs.readFile(gitPath, "utf8")).trim();
-      const match = /^gitdir:\s*(.+)$/.exec(content);
+    let gitDir = gitPath;
+    if (!gitStat.isDirectory()) {
+      if (!gitStat.isFile()) return { isGitRepo: false };
+      const pointer = await readGitMetadata(gitPath);
+      const match = /^gitdir:[ \t]*(.+)$/.exec(pointer);
       if (!match) return { isGitRepo: false };
-      const resolved = path.resolve(projectRoot, match[1].trim());
-      const resolvedStat = await fs.lstat(resolved).catch(() => undefined);
-      if (resolvedStat && !resolvedStat.isSymbolicLink() && resolvedStat.isDirectory()) {
-        gitDir = resolved;
+      gitDir = path.resolve(root, match[1].trim());
+      if (!isPathInside(root, gitDir) && !await isLinkedWorktree(gitPath, gitDir)) {
+        return { isGitRepo: false };
       }
     }
-    if (!gitDir) return { isGitRepo: false };
 
     const headPath = path.join(gitDir, "HEAD");
     const headStat = await fs.lstat(headPath);
-    if (headStat.isSymbolicLink() || !headStat.isFile()) {
-      return { isGitRepo: true, branch: "HEAD" };
-    }
-    const headText = (await fs.readFile(headPath, "utf8")).trim();
+    if (!headStat.isFile()) return { isGitRepo: true, branch: "HEAD" };
+    const headText = await readGitMetadata(headPath);
     const refMatch = /^ref:\s*refs\/heads\/([A-Za-z0-9._/-]+)$/.exec(headText);
     if (refMatch && !refMatch[1].split("/").includes("..")) {
       return { isGitRepo: true, branch: refMatch[1] };
@@ -1688,6 +1632,29 @@ async function inspectGitRepo(projectRoot: string): Promise<{ isGitRepo: boolean
   } catch {
     return { isGitRepo: false };
   }
+}
+
+async function readGitMetadata(filePath: string): Promise<string> {
+  const maxBytes = 8 * 1024;
+  const handle = await openRegularFile(filePath, { singleLink: true });
+  try {
+    const bytes = await readBoundedFile(handle, maxBytes + 1);
+    return bytes.length <= maxBytes ? bytes.toString("utf8").trim() : "";
+  } finally {
+    await handle.close();
+  }
+}
+
+async function isLinkedWorktree(gitPath: string, gitDir: string): Promise<boolean> {
+  const worktreesDir = path.dirname(gitDir);
+  if (path.basename(worktreesDir) !== "worktrees") return false;
+  const [backlink, commonDir] = await Promise.all([
+    readGitMetadata(path.join(gitDir, "gitdir")),
+    readGitMetadata(path.join(gitDir, "commondir"))
+  ]);
+  return Boolean(backlink && commonDir &&
+    path.resolve(gitDir, backlink) === gitPath &&
+    path.resolve(gitDir, commonDir) === path.dirname(worktreesDir));
 }
 
 async function inspectDockerAvailability(): Promise<{ installed: boolean; running: boolean }> {
@@ -1711,6 +1678,8 @@ async function startTunnel(
     projectRoot: string;
     configPath: string;
     relayConnector?: RelayConnectorState;
+    requireRelayAttach?: boolean;
+    children: ChildProcess[];
     tokenEnv: string;
     token: string;
   }
@@ -1736,7 +1705,9 @@ async function startTunnel(
       context.configPath,
       stateDir,
       context.tokenEnv,
-      context.token
+      context.token,
+      context.children,
+      context.requireRelayAttach
     );
   }
   if (tunnelMode !== "cloudflare") {
@@ -1748,11 +1719,12 @@ async function startTunnel(
 
   const outPath = path.join(stateDir, "cloudflared.out.log");
   const errPath = path.join(stateDir, "cloudflared.err.log");
-  const startOffsets = await Promise.all([getFileSizeOrZero(outPath), getFileSizeOrZero(errPath)]);
-  const child = spawnDetachedWithLogs("cloudflared", ["tunnel", "--url", localMcpUrl], {}, outPath, errPath);
-  child.unref();
+  const readers = await Promise.all([createStartupLogReader(outPath), createStartupLogReader(errPath)]);
+  const child = await spawnDetachedWithLogs("cloudflared", ["tunnel", "--url", localMcpUrl], {}, outPath, errPath);
+  context.children.push(child);
+  await waitForSpawn(child);
 
-  const publicBaseUrl = await waitForCloudflareUrl([outPath, errPath], startOffsets, 30000);
+  const publicBaseUrl = await waitForCloudflareUrl(child, readers, [outPath, errPath]);
   return {
     mode: "cloudflare",
     pid: child.pid,
@@ -1763,21 +1735,36 @@ async function startTunnel(
 }
 
 async function waitForCloudflareUrl(
-  logPaths: string[],
-  startOffsets: number[],
-  timeoutMs: number
+  child: ChildProcess,
+  readers: Array<() => Promise<string>>,
+  logPaths: string[]
 ): Promise<string> {
-  const deadline = Date.now() + timeoutMs;
-  const pattern = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/i;
-  while (Date.now() < deadline) {
-    for (let index = 0; index < logPaths.length; index += 1) {
-      const text = await readTextFromOffsetIfExists(logPaths[index], startOffsets[index] ?? 0);
-      const match = text.match(pattern);
+  const deadline = performance.now() + 30_000;
+  const pattern = /https:\/\/[a-z0-9-]{1,63}\.trycloudflare\.com/i;
+  while (performance.now() < deadline) {
+    if (!isLiveChild(child)) throw new Error(`cloudflared exited during startup. See ${logPaths.join(" and ")}`);
+    for (const read of readers) {
+      const match = (await read()).match(pattern);
       if (match) return match[0];
     }
-    await sleep(500);
+    await sleep(100);
   }
   throw new Error(`Timed out waiting for cloudflared URL. See ${logPaths.join(" and ")}`);
+}
+
+function waitForSpawn(child: ChildProcess): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const onError = (error: Error) => {
+      child.off("spawn", onSpawn);
+      reject(error);
+    };
+    const onSpawn = () => {
+      child.off("error", onError);
+      resolve();
+    };
+    child.once("error", onError);
+    child.once("spawn", onSpawn);
+  });
 }
 
 async function inspectRelayRunnerAttachment(
@@ -1808,31 +1795,29 @@ async function inspectRelayRunnerAttachment(
 }
 
 async function waitForRelayRunnerStartup(
-  pid: number | undefined,
+  child: ChildProcess,
   outPath: string,
   errPath: string,
-  startOffsets: [number, number],
+  readStartupLog: () => Promise<string>,
   connectorId: string,
   timeoutMs: number
-): Promise<void> {
+): Promise<boolean> {
   const acceptedMarker = `Relay accepted connector "${connectorId}".`;
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (!pid || !isProcessRunning(pid)) {
+  const deadline = performance.now() + timeoutMs;
+  while (performance.now() < deadline) {
+    if (!isLiveChild(child)) {
       const errTail = await tailTextIfExists(errPath, 20);
       const outTail = await tailTextIfExists(outPath, 20);
       const detail = [errTail, outTail].filter(Boolean).join("\n");
       throw new Error(`Relay runner exited during startup. See ${errPath}${detail ? `\n${detail}` : ""}`);
     }
-    const outText = await readTextFromOffsetIfExists(outPath, startOffsets[0]);
+    const outText = await readStartupLog();
     if (outText.includes(acceptedMarker)) {
-      return;
+      return true;
     }
     const fatalHttpMatch = /Unexpected server response:\s*(401|403|404)\b/.exec(outText);
     const fatalCloseMatch = /relay closed the connection \(code (4001|4002|4003)\)(?::\s*([^\r\n]+))?/.exec(outText);
     if (fatalHttpMatch || fatalCloseMatch) {
-      stopProcess(pid);
-      await waitForExit(pid, 2000);
       const reason = fatalHttpMatch
         ? `HTTP ${fatalHttpMatch[1]}`
         : `close code ${fatalCloseMatch![1]}${fatalCloseMatch![2] ? ` (${fatalCloseMatch![2].trim()})` : ""}`;
@@ -1844,10 +1829,11 @@ async function waitForRelayRunnerStartup(
     }
     await sleep(100);
   }
-  if (!pid || !isProcessRunning(pid)) {
+  if (!isLiveChild(child)) {
     const errTail = await tailTextIfExists(errPath, 20);
     throw new Error(`Relay runner exited during startup. See ${errPath}${errTail ? `\n${errTail}` : ""}`);
   }
+  return false;
 }
 
 async function startWorkerRelayRunner(
@@ -1857,7 +1843,9 @@ async function startWorkerRelayRunner(
   configPath: string,
   stateDir: string,
   tokenEnv: string,
-  token: string
+  token: string,
+  children: ChildProcess[],
+  requireAttach = false
 ): Promise<TunnelState> {
   const runnerEntry = path.resolve(REPO_ROOT, "dist", "cli", "relayRunner.js");
   if (!fsSync.existsSync(runnerEntry)) {
@@ -1865,14 +1853,14 @@ async function startWorkerRelayRunner(
   }
   const outPath = path.join(stateDir, "relay-runner.out.log");
   const errPath = path.join(stateDir, "relay-runner.err.log");
-  const startOffsets = (await Promise.all([getFileSizeOrZero(outPath), getFileSizeOrZero(errPath)])) as [number, number];
+  const readStartupLog = await createStartupLogReader(outPath);
   const runnerExtraEnv: Record<string, string> = {
     [relayConnector.pairingSecretEnv]: relayConnector.pairingSecret
   };
   if (relayConnector.authMode === "oauth") {
     runnerExtraEnv[tokenEnv] = token;
   }
-  const child = spawnDetachedWithLogs(
+  const child = await spawnDetachedWithLogs(
     process.execPath,
     [runnerEntry, `--config=${configPath}`],
     {
@@ -1882,8 +1870,12 @@ async function startWorkerRelayRunner(
     outPath,
     errPath
   );
-  child.unref();
-  await waitForRelayRunnerStartup(child.pid, outPath, errPath, startOffsets, relayConnector.connectorId, 5000);
+  children.push(child);
+  await waitForSpawn(child);
+  const attached = await waitForRelayRunnerStartup(child, outPath, errPath, readStartupLog, relayConnector.connectorId, 5000);
+  if (requireAttach && !attached) {
+    throw new Error("Timed out verifying the legacy Relay pairing with the Worker.");
+  }
   const publicMcpUrl = `${relayConnector.relayBaseUrl.replace(/\/+$/, "")}/mcp/${encodeURIComponent(relayConnector.connectorId)}`;
   return {
     mode: "worker-relay",
@@ -2137,6 +2129,39 @@ async function prepareRelayConnector(options: BridgeStartOptions, realStateDir: 
   }
 
   const adminToken = resolveRelayAdminCredential(target, options, adminTokenEnv);
+  if (!existing && wantConnectorId) {
+    const legacyBridge = await readLegacyBridgeState(options);
+    const legacyTunnel = legacyBridge?.state.tunnel;
+    const legacy = legacyBridge && legacyTunnel?.mode === "worker-relay" && legacyTunnel.connectorId === wantConnectorId &&
+      legacyTunnel.relayBaseUrl?.replace(/\/+$/, "") === target.normalizedUrl
+      ? await readRelayStateIfExists(path.join(legacyBridge.legacyDir, "relay-state.json"))
+      : undefined;
+    if (legacy?.connectorId === wantConnectorId && legacy.relayBaseUrl.replace(/\/+$/, "") === target.normalizedUrl) {
+      // Confirm the connector with the approved Worker. Persist the old secret
+      // only after the new runner has proved it can authenticate with that Worker.
+      const remote = await callRelayAdmin(target.normalizedUrl, adminToken, "GET", `/admin/connectors/${encodeURIComponent(wantConnectorId)}`);
+      if (remote.provisioned === true) {
+        if (remote.runnerAttached === true) {
+          throw new Error("The legacy Relay connector still has an attached runner. Stop that runner before reconnecting.");
+        }
+        const connector = RelayConnectorStateSchema.parse({
+          connectorId: wantConnectorId,
+          relayBaseUrl: target.normalizedUrl,
+          pairingSecret: legacy.pairingSecret,
+          pairingSecretEnv,
+          adminTokenEnv,
+          authMode: remote.authMode,
+          authGeneration: remote.authGeneration ?? undefined,
+          createdAt: remote.createdAt ?? undefined,
+          rotatedAt: remote.rotatedAt ?? undefined
+        });
+        if (connector.authMode !== desiredAuthMode || (connector.authMode === "oauth" && !connector.authGeneration)) {
+          throw new Error("Use the existing Relay authentication mode for the first launch, then change it in Studio.");
+        }
+        return { connector, persistAfterAttach: true };
+      }
+    }
+  }
   const sameRelayExistingId =
     existing?.connectorId && existing.relayBaseUrl.replace(/\/+$/, "") === target.normalizedUrl
       ? existing.connectorId
@@ -2426,20 +2451,22 @@ async function callRelayAdmin(
   }
   const url = new URL(pathSuffix, origin).toString();
   let response: Response;
+  let text: string;
   try {
     response = await proxyAwareFetch(url, {
       method,
       redirect: "manual",
+      signal: AbortSignal.timeout(15_000),
       headers: {
         Authorization: `Bearer ${adminToken}`,
         ...(body ? { "Content-Type": "application/json" } : {})
       },
       body: body ? JSON.stringify(body) : undefined
     });
+    text = (await readBoundedResponseBytes(response, 256 * 1024)).toString("utf8");
   } catch (error) {
     throw new Error(`Relay admin request failed (${method} ${pathSuffix}): ${formatNetworkError(error)}`);
   }
-  const text = await response.text();
   let parsed: Record<string, unknown> | undefined;
   try {
     parsed = text ? (JSON.parse(text) as Record<string, unknown>) : undefined;
@@ -2538,133 +2565,88 @@ async function readParsedConfigIfExists(filePath: string): Promise<RuntimeConfig
   return validated.success ? validated.data : undefined;
 }
 
-async function readTextIfExists(filePath: string): Promise<string> {
-  try {
-    return await fs.readFile(filePath, "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return "";
-    throw error;
-  }
-}
+const STARTUP_LOG_CHUNK_BYTES = 64 * 1024;
+const STARTUP_LOG_OVERLAP = 4096;
 
 async function tailTextIfExists(filePath: string, maxLines: number): Promise<string> {
-  const text = await readTextIfExists(filePath);
-  if (!text.trim()) return "";
-  return text.trimEnd().split(/\r?\n/).slice(-maxLines).join("\n");
-}
-
-function openRegularAppendLog(logPath: string): number {
-  const noFollowFlag = fsSync.constants.O_NOFOLLOW ?? 0;
-  if (noFollowFlag === 0) {
+  try {
+    const handle = await openRegularFile(filePath, { privateOwner: true, singleLink: true });
     try {
-      const existing = fsSync.lstatSync(logPath);
-      if (existing.isSymbolicLink() || !existing.isFile()) {
-        throw new Error(`Refusing to open symlinked or non-regular log file: ${logPath}`);
-      }
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-        throw error;
-      }
+      const { size } = await handle.stat();
+      const position = Math.max(0, size - STARTUP_LOG_CHUNK_BYTES);
+      const bytes = await readBoundedFile(handle, STARTUP_LOG_CHUNK_BYTES, position);
+      return bytes.toString("utf8").trimEnd().split(/\r?\n/).slice(-maxLines).join("\n");
+    } finally {
+      await handle.close();
     }
-  }
-  const flags =
-    fsSync.constants.O_WRONLY |
-    fsSync.constants.O_CREAT |
-    fsSync.constants.O_APPEND |
-    noFollowFlag;
-  let fd: number;
-  try {
-    fd = fsSync.openSync(logPath, flags, 0o600);
-  } catch (error) {
-    const err = error as NodeJS.ErrnoException;
-    if (err.code === "ELOOP") {
-      throw new Error(`Refusing to open symlinked log file: ${logPath}`);
-    }
-    throw error;
-  }
-  try {
-    const stat = fsSync.fstatSync(fd);
-    if (!stat.isFile()) {
-      throw new Error(`Refusing to open non-regular log file: ${logPath}`);
-    }
-    if (process.platform !== "win32") {
-      try {
-        fsSync.fchmodSync(fd, 0o600);
-      } catch {
-        // Ignore filesystems that reject fchmod.
-      }
-    }
-    return fd;
-  } catch (error) {
-    closeFdQuietly(fd);
-    throw error;
+  } catch {
+    // Log diagnostics must not mask the startup failure.
+    return "";
   }
 }
 
-function spawnDetachedWithLogs(
+async function spawnDetachedWithLogs(
   command: string,
   args: string[],
   options: Omit<SpawnOptions, "detached" | "stdio">,
   outPath: string,
   errPath: string,
   ipc = false
-): ChildProcess {
-  const outFd = openRegularAppendLog(outPath);
-  let errFd: number | undefined;
+): Promise<ChildProcess> {
+  const flags = fsSync.constants.O_WRONLY | fsSync.constants.O_CREAT | fsSync.constants.O_APPEND;
+  const openLog = (logPath: string) => openRegularFile(logPath, { flags, privateOwner: true, singleLink: true })
+    .catch((error) => {
+      throw new Error(`Cannot open Bridge log ${logPath} (symlink or unsafe file): ${String(error)}`, { cause: error });
+    });
+  const out = await openLog(outPath);
+  let err: fs.FileHandle | undefined;
   try {
-    errFd = openRegularAppendLog(errPath);
+    err = await openLog(errPath);
     return spawn(command, args, {
       ...options,
       detached: true,
-      stdio: ipc ? ["ignore", outFd, errFd, "ipc"] : ["ignore", outFd, errFd]
+      stdio: ipc ? ["ignore", out.fd, err.fd, "ipc"] : ["ignore", out.fd, err.fd]
     });
   } finally {
-    closeFdQuietly(outFd);
-    if (errFd !== undefined) closeFdQuietly(errFd);
+    // Give the caller the child before the event loop can deliver spawn or error.
+    void out.close().catch(() => undefined);
+    void err?.close().catch(() => undefined);
   }
 }
 
-function closeFdQuietly(fd: number): void {
-  try {
-    fsSync.closeSync(fd);
-  } catch {
-    // Descriptor may already be closed.
-  }
-}
+async function createStartupLogReader(filePath: string): Promise<() => Promise<string>> {
+  const initial = await fs.lstat(filePath).catch((error) => {
+    if (!isMissingFile(error)) throw error;
+  });
+  let offset = initial?.size ?? 0;
+  let device = initial?.dev;
+  let inode = initial?.ino;
+  let carry = "";
 
-async function getFileSizeOrZero(filePath: string): Promise<number> {
-  try {
-    const stat = await fs.lstat(filePath);
-    if (stat.isSymbolicLink() || !stat.isFile()) return 0;
-    return stat.size;
-  } catch {
-    return 0;
-  }
-}
-
-async function readTextFromOffsetIfExists(filePath: string, offset: number): Promise<string> {
-  let handle: fs.FileHandle;
-  const noFollowFlag = fsSync.constants.O_NOFOLLOW ?? 0;
-  try {
-    handle = await fs.open(filePath, fsSync.constants.O_RDONLY | noFollowFlag);
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === "ENOENT" || code === "ELOOP") return "";
-    throw error;
-  }
-  try {
-    const stat = await handle.stat();
-    if (!stat.isFile()) return "";
-    const { size } = stat;
-    const safeOffset = offset <= size ? offset : 0;
-    const remaining = size - safeOffset;
-    if (remaining <= 0) return "";
-    const buffer = Buffer.alloc(remaining);
-    await handle.read(buffer, 0, remaining, safeOffset);
-    return buffer.toString("utf8");
-  } finally {
-    await handle.close();
-  }
+  return async () => {
+    const handle = await openRegularFile(filePath, { privateOwner: true, singleLink: true }).catch((error) => {
+      if (!isMissingFile(error)) throw error;
+    });
+    if (!handle) return "";
+    try {
+      const stat = await handle.stat();
+      if (device !== stat.dev || inode !== stat.ino || offset > stat.size) {
+        device = stat.dev;
+        inode = stat.ino;
+        offset = 0;
+        carry = "";
+      }
+      const count = Math.min(STARTUP_LOG_CHUNK_BYTES, stat.size - offset);
+      if (count === 0) return "";
+      const bytes = await readBoundedFile(handle, count, offset);
+      offset += bytes.length;
+      const text = carry + bytes.toString("utf8");
+      carry = text.slice(-STARTUP_LOG_OVERLAP);
+      return text;
+    } finally {
+      await handle.close();
+    }
+  };
 }
 
 async function canonicalizePath(targetPath: string): Promise<string> {
@@ -2723,12 +2705,77 @@ async function inspectProcessCommand(pid: number): Promise<string | undefined> {
       const line = stdout.trim();
       return line || undefined;
     }
-    const { stdout } = await execFileAsync("ps", ["-p", String(pid), "-o", "args="], { timeout: 2000 });
+    const { stdout } = await execFileAsync("ps", ["-ww", "-p", String(pid), "-o", "args="], { timeout: 2000 });
     const line = stdout.trim();
     return line || undefined;
   } catch {
     return undefined;
   }
+}
+
+type LegacyBridgeProcess = { kind: StoppedProcessRecord["kind"]; pid: number; command: string };
+
+async function readLegacyBridgeState(options: BridgeLocation) {
+  if (options.stateDir || options.config) return;
+  const projectRoot = await canonicalizePath(options.projectRoot ?? process.cwd());
+  const legacyDir = path.join(projectRoot, ".secure-mcp");
+  const configPath = path.join(legacyDir, "runtime.config.json");
+  const state = await readBridgeStateIfExists(path.join(legacyDir, "bridge-state.json"));
+  if (state?.configPath === configPath && await canonicalizePath(state.projectRoot) === projectRoot) {
+    return { legacyDir, configPath, state };
+  }
+}
+
+async function findLegacyBridgeProcesses(options: BridgeLocation): Promise<LegacyBridgeProcess[]> {
+  // Workspace state supplies PID hints only. Reconstruct the command from the
+  // installed entry point and fixed project path, and check the live process.
+  const legacy = await readLegacyBridgeState(options);
+  if (!legacy) return [];
+  const { state, configPath } = legacy;
+
+  const candidates: LegacyBridgeProcess[] = [];
+  if (state.tunnel.mode === "worker-relay" && state.tunnel.pid) {
+    const entry = path.join(REPO_ROOT, "dist", "cli", "relayRunner.js");
+    candidates.push({ kind: "tunnel", pid: state.tunnel.pid, command: `${process.execPath} ${entry} --config=${configPath}` });
+  }
+  const entry = path.join(REPO_ROOT, "dist", "index.js");
+  candidates.push({ kind: "runtime", pid: state.runtime.pid, command: `${process.execPath} ${entry} --config=${configPath}` });
+  const checks = await Promise.all(candidates.map(isLegacyBridgeProcessRunning));
+  return candidates.filter((_, index) => checks[index]);
+}
+
+async function isLegacyBridgeProcessRunning({ pid, command }: LegacyBridgeProcess): Promise<boolean> {
+  return isProcessRunning(pid) && await inspectProcessCommand(pid) === command;
+}
+
+async function getLegacyBridgeStatus(options: BridgeLocation): Promise<BridgeStatusSnapshot | undefined> {
+  const processes = await findLegacyBridgeProcesses(options);
+  if (!processes.length) return;
+  const runtimePid = processes.find(({ kind }) => kind === "runtime")?.pid;
+  const tunnelPid = processes.find(({ kind }) => kind === "tunnel")?.pid;
+  return { running: Boolean(runtimePid), legacyBridge: true, runtimePid, tunnelRunning: Boolean(tunnelPid), tunnelPid };
+}
+
+async function assertNoLegacyBridge(options: BridgeLocation): Promise<void> {
+  if ((await findLegacyBridgeProcesses(options)).length) {
+    throw new Error("检测到升级前启动的 RepoBridge 服务。请先停止旧版服务，再使用当前配置启动。");
+  }
+}
+
+async function stopLegacyBridge(processes: LegacyBridgeProcess[]): Promise<StoppedProcessRecord[]> {
+  const stopped: StoppedProcessRecord[] = [];
+  for (const legacy of processes) {
+    const { kind, pid } = legacy;
+    if (!await isLegacyBridgeProcessRunning(legacy)) {
+      const running = isProcessRunning(pid);
+      stopped.push({ kind, pid, stopped: false, exited: !running, ...(running ? { skippedReason: "unverified-process" } : {}) });
+      continue;
+    }
+    // Only signal the verified PID. The workspace cannot nominate a process group.
+    const result = await stopVerifiedProcess(pid, () => isLegacyBridgeProcessRunning(legacy), false);
+    stopped.push({ kind, pid, ...result });
+  }
+  return stopped;
 }
 
 async function isManagedRuntimeRunning(state: BridgeState, ownership: ProcessOwnership): Promise<boolean> {
@@ -2774,37 +2821,86 @@ function isProcessRunning(pid: number | undefined): boolean {
   try {
     process.kill(pid, 0);
     return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+function signalProcess(pid: number, signal: NodeJS.Signals, group = true): boolean {
+  if (group && process.platform !== "win32") {
+    try {
+      process.kill(-pid, signal);
+      return true;
+    } catch {
+      // A process launched without a dedicated group may still accept the signal.
+    }
+  }
+  try {
+    process.kill(pid, signal);
+    return true;
   } catch {
     return false;
   }
 }
 
-function stopProcess(pid: number | undefined): boolean {
-  if (!pid || !isProcessRunning(pid)) return false;
+function isLiveChild(child: ChildProcess): child is ChildProcess & { pid: number } {
+  return Boolean(child.pid) && child.exitCode === null && child.signalCode === null;
+}
+
+async function stopStartedChild(child: ChildProcess): Promise<boolean> {
+  if (!isLiveChild(child)) return true;
+  if (signalProcess(child.pid, "SIGTERM") && await waitUntilExited(() => isLiveChild(child), 3000)) return true;
+  if (isLiveChild(child)) signalProcess(child.pid, "SIGKILL");
+  return waitUntilExited(() => isLiveChild(child), 1000);
+}
+
+async function processStartIdentity(pid: number): Promise<string | undefined> {
   try {
-    if (process.platform === "win32") {
-      process.kill(pid, "SIGTERM");
-    } else {
-      process.kill(-pid, "SIGTERM");
+    if (process.platform === "linux") {
+      const stat = await fs.readFile(`/proc/${pid}/stat`, "utf8");
+      // Field 22 follows the parenthesized command, which can contain spaces.
+      return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
     }
-    return true;
+    if (process.platform === "darwin") {
+      const { stdout } = await execFileAsync("ps", ["-p", String(pid), "-o", "lstart="], {
+        timeout: 2000,
+        maxBuffer: 4096
+      });
+      return stdout.trim() || undefined;
+    }
   } catch {
-    try {
-      process.kill(pid, "SIGTERM");
-      return true;
-    } catch {
-      return false;
-    }
+    // The original process may already have exited.
   }
 }
 
-async function waitForExit(pid: number, timeoutMs: number): Promise<boolean> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (!isProcessRunning(pid)) return true;
+async function stopVerifiedProcess(
+  pid: number,
+  verify: () => Promise<boolean>,
+  group = true
+): Promise<Pick<StoppedProcessRecord, "stopped" | "exited" | "skippedReason">> {
+  const identity = await processStartIdentity(pid);
+  if (!await verify() || (identity && identity !== await processStartIdentity(pid))) {
+    const exited = !isProcessRunning(pid);
+    return { stopped: false, exited, ...(exited ? {} : { skippedReason: "unverified-process" }) };
+  }
+
+  let stopped = signalProcess(pid, "SIGTERM", group);
+  const alive = () => isProcessRunning(pid);
+  if (stopped && await waitUntilExited(alive, 3000)) return { stopped, exited: true };
+  if (identity && await verify() && identity === await processStartIdentity(pid)) {
+    stopped = signalProcess(pid, "SIGKILL", group) || stopped;
+    return { stopped, exited: await waitUntilExited(alive, 1000) };
+  }
+  return { stopped, exited: !alive() };
+}
+
+async function waitUntilExited(alive: () => boolean, timeoutMs: number): Promise<boolean> {
+  const deadline = performance.now() + timeoutMs;
+  while (performance.now() < deadline) {
+    if (!alive()) return true;
     await sleep(100);
   }
-  return !isProcessRunning(pid);
+  return !alive();
 }
 
 export function commandExists(command: string): boolean {

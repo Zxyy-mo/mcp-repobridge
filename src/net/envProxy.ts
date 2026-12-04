@@ -9,7 +9,7 @@ import http from "node:http";
 import https from "node:https";
 import net from "node:net";
 import tls from "node:tls";
-import type { Duplex } from "node:stream";
+import { Readable, type Duplex } from "node:stream";
 
 const PROXY_CONNECT_TIMEOUT_MS = 15_000;
 const MAX_REDIRECTS = 5;
@@ -116,7 +116,7 @@ class HttpConnectProxyAgent extends https.Agent {
   private readonly proxyUrl: URL;
   private readonly secureTarget: boolean;
 
-  constructor(proxyUrl: URL, secureTarget: boolean) {
+  constructor(proxyUrl: URL, secureTarget: boolean, private readonly signal?: AbortSignal | null) {
     super({ keepAlive: false });
     this.proxyUrl = proxyUrl;
     this.secureTarget = secureTarget;
@@ -158,6 +158,7 @@ class HttpConnectProxyAgent extends https.Agent {
       method: "CONNECT",
       path: authority,
       headers: proxyHeaders,
+      signal: this.signal ?? undefined,
       ...(this.proxyUrl.protocol === "https:" ? { rejectUnauthorized: true } : {})
     });
 
@@ -252,7 +253,7 @@ function sendViaProxyOnce(
     let req: http.ClientRequest;
 
     if (isSecureTarget) {
-      const agent = new HttpConnectProxyAgent(proxyUrl, true);
+      const agent = new HttpConnectProxyAgent(proxyUrl, true, signal);
       req = https.request(
         {
           protocol: "https:",
@@ -302,20 +303,9 @@ function sendViaProxyOnce(
     }
 
     function handleIncomingResponse(res: http.IncomingMessage): void {
-      const chunks: Buffer[] = [];
-      res.on("data", (chunk: Buffer | string) => {
-        chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
-      });
-      res.once("error", (err) => {
-        if (settled) return;
-        settled = true;
-        cleanupAbort();
-        reject(err);
-      });
-      res.once("end", () => {
-        if (settled) return;
-        settled = true;
-        cleanupAbort();
+      res.once("end", cleanupAbort);
+      res.once("close", cleanupAbort);
+      try {
         const status = res.statusCode ?? 502;
         const responseHeaders = new Headers();
         for (const [key, value] of Object.entries(res.headers)) {
@@ -326,9 +316,26 @@ function sendViaProxyOnce(
             responseHeaders.append(key, value);
           }
         }
-        const payload = NULL_BODY_STATUSES.has(status) ? null : Buffer.concat(chunks);
-        resolve(new Response(payload, { status, statusText: res.statusMessage ?? "", headers: responseHeaders }));
-      });
+        // Node's adapter returns a native Web stream; Node and DOM .d.ts files
+        // declare different BYOB signatures for that same runtime type.
+        const stream = method === "HEAD" || NULL_BODY_STATUSES.has(status) ? null : Readable.toWeb(res, {
+          strategy: {
+            highWaterMark: res.readableHighWaterMark,
+            size: (chunk: Uint8Array) => chunk.byteLength
+          }
+        }) as unknown as ReadableStream<Uint8Array>;
+        const response = new Response(stream, { status, statusText: res.statusMessage ?? "", headers: responseHeaders });
+        if (!stream) {
+          res.on("error", () => undefined);
+          res.resume();
+        }
+        settled = true;
+        resolve(response);
+      } catch (error) {
+        settled = true;
+        res.destroy();
+        reject(error);
+      }
     }
 
     req.once("error", (err) => {
@@ -371,17 +378,18 @@ export async function proxyAwareFetch(
     init?.body !== undefined ? init.body : input instanceof Request ? input.body : undefined
   );
   const redirectMode = init?.redirect ?? "follow";
+  const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
 
   for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
     const proxyUrl = resolveEnvProxyUrl(currentUrl);
     const response = proxyUrl
-      ? await sendViaProxyOnce(currentUrl, proxyUrl, method, baseHeaders, bodyBuffer, init?.signal)
+      ? await sendViaProxyOnce(currentUrl, proxyUrl, method, baseHeaders, bodyBuffer, signal)
       : await fetch(currentUrl, {
           method,
           headers: baseHeaders,
           body: bodyBuffer ? (new Uint8Array(bodyBuffer) as BodyInit) : undefined,
           redirect: "manual",
-          signal: init?.signal
+          signal
         });
 
     const location = response.headers.get("location");
@@ -389,6 +397,7 @@ export async function proxyAwareFetch(
     if (!isRedirect || redirectMode === "manual") {
       return response;
     }
+    void response.body?.cancel().catch(() => undefined);
     if (redirectMode === "error") {
       throw new TypeError(`Unexpected redirect (${response.status}) for ${currentUrl.toString()}`);
     }

@@ -1,5 +1,8 @@
 import type { RuntimeConfig } from "../src/config/config.js";
 
+export const e2eSandboxImageOverride = process.env.REPOBRIDGE_TEST_SANDBOX_IMAGE?.trim();
+export const e2eSandboxImage = e2eSandboxImageOverride || "secure-mcp-sandbox:latest";
+
 type DeepPartial<T> = {
   [K in keyof T]?: T[K] extends object ? DeepPartial<T[K]> : T[K];
 };
@@ -89,10 +92,10 @@ export function testConfig(root: string, overrides: DeepPartial<RuntimeConfig> =
       codexCommand: "codex",
       codexArgs: [
         "exec",
+        "-c",
+        'approval_policy="never"',
         "--sandbox",
         "workspace-write",
-        "--ask-for-approval",
-        "never",
         "--json",
         "-"
       ],

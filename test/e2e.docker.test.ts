@@ -7,7 +7,7 @@ import { inspectSandbox, startSandbox, stopSandbox } from "../src/sandbox/docker
 import { sandboxTaskStatus, sandboxTaskTail } from "../src/sandbox/taskRunner.js";
 import { execContainerTool } from "../src/tools/execContainer.js";
 import { spawnLimited } from "../src/utils/childProcess.js";
-import { testConfig } from "./helpers.js";
+import { e2eSandboxImage, e2eSandboxImageOverride, testConfig } from "./helpers.js";
 
 const RUN_E2E = process.env.RUN_E2E === "1";
 
@@ -25,7 +25,7 @@ describe.skipIf(!RUN_E2E)("docker sandbox e2e", () => {
       audit: { enabled: false },
       sandbox: {
         containerName: `mcp-repobridge-e2e-${process.pid}`,
-        image: "secure-mcp-sandbox:latest",
+        image: e2eSandboxImage,
         timeoutMs: 1500,
         // Wait for plain commands instead of accepting them as tasks on hosts
         // where a docker exec round trip exceeds the short default yield.
@@ -140,18 +140,19 @@ describe.skipIf(!RUN_E2E)("docker sandbox e2e", () => {
 });
 
 async function ensureSandboxImage(): Promise<void> {
-  const inspected = await spawnLimited("docker", ["image", "inspect", "secure-mcp-sandbox:latest"], {
+  const inspected = await spawnLimited("docker", ["image", "inspect", e2eSandboxImage], {
     timeoutMs: 30000,
     maxOutputBytes: 20000
   });
   if (inspected.code === 0) return;
+  if (e2eSandboxImageOverride) throw new Error(`Test sandbox image is unavailable: ${inspected.stderr}`);
 
   const built = await spawnLimited("docker", [
     "build",
     "-f",
     "docker/Dockerfile.sandbox",
     "-t",
-    "secure-mcp-sandbox:latest",
+    e2eSandboxImage,
     "docker"
   ], {
     timeoutMs: 120000,

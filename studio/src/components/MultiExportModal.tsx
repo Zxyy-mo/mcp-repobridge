@@ -26,6 +26,7 @@ export function MultiExportModal({
       projects.filter(
         (item) =>
           item.status.running &&
+          !item.status.legacyBridge &&
           item.status.configSummary?.authMode !== "relay-jwt" &&
           item.status.relayAuthMode !== "oauth"
       ),

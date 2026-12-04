@@ -4,7 +4,8 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import type { RuntimeConfig } from "../config/config.js";
 import { StructuredToolError } from "../policy/errors.js";
-import { isSecretLikeRelativePath } from "../policy/pathPolicy.js";
+import { isSecretLikeRelativePath, isSubpath } from "../policy/pathPolicy.js";
+import { readBoundedFile } from "../utils/safeFile.js";
 
 const SKILL_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/;
 
@@ -162,7 +163,7 @@ async function loadDocumentSkills(config: RuntimeConfig): Promise<LoadedDocument
         message: `Relative Skill directory resolves outside the workspace: ${configuredDir}`
       });
     }
-    if (insideWorkspace && isSecretLikeRelativePath(workspaceRelative)) {
+    if (insideWorkspace && isSecretLikeRelativePath(workspaceRelative, "directory")) {
       throw new StructuredToolError({
         code: "SKILL_ROOT_BLOCKED",
         category: "permission",
@@ -198,7 +199,7 @@ async function loadSkillFile(
     const candidate = path.join(directory, filename);
     let handle: Awaited<ReturnType<typeof fs.open>>;
     try {
-      handle = await fs.open(candidate, constants.O_RDONLY | constants.O_NOFOLLOW);
+      handle = await fs.open(candidate, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code === "ENOENT") continue;
@@ -210,8 +211,9 @@ async function loadSkillFile(
     try {
       const stat = await handle.stat();
       if (!stat.isFile() || stat.size > config.extensions.maxSkillBytes) return undefined;
-      const content = await handle.readFile();
-      if (content.length > config.extensions.maxSkillBytes) return undefined;
+      // Read one extra byte to detect growth without allocating the full configured limit.
+      const content = await readBoundedFile(handle, stat.size + 1);
+      if (content.length > stat.size) return undefined;
       const metadata = parseFrontmatter(content.toString("utf8"));
       const name = metadata.name || fallbackName;
       if (!SKILL_NAME_PATTERN.test(name)) return undefined;
@@ -272,9 +274,4 @@ function discoverSkillRecovery(name: string) {
     arguments: { kind: "skill", name },
     reason: "Refresh the configured Skill descriptor and revision before reading it."
   };
-}
-
-function isSubpath(root: string, candidate: string): boolean {
-  const relative = path.relative(root, candidate);
-  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
 }

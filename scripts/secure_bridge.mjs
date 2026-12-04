@@ -120,7 +120,7 @@ function printUsage() {
 
 Client presets & compatibility options:
   --client-preset gemini-superassistant|gemini-devmode|local-cli|chatgpt
-  --safety-mode read-only-sandbox|read-only-strict|sandbox-plus-handoff
+  --safety-mode read-only-sandbox|read-only-strict|sandbox-plus-handoff|workspace-direct-edit
   --tool-profile full|compact
   --tool-result-mode text-and-structured|summary-only
   --session-mode auto|stateful|stateless

@@ -54,17 +54,16 @@ export async function processNextCodexTask(
     }).catch(() => undefined);
   }, config.codexHandoff.workerHeartbeatIntervalMs);
   heartbeatTimer.unref();
-  let result: NonNullable<CodexTask["result"]>;
+  let execution: NonNullable<CodexTask["result"]>;
   try {
     const contextDrift = await detectContextDrift(config, task);
-    result = contextDrift.length > 0 && config.codexHandoff.failOnContextDrift
+    execution = contextDrift.length > 0 && config.codexHandoff.failOnContextDrift
       ? await contextDriftResult(config, task, contextDrift)
       : await runCodexTask(config, task);
   } finally {
     clearInterval(heartbeatTimer);
   }
-  const status = result.canceled ? "canceled" : result.exitCode === 0 && !result.timedOut ? "succeeded" : "failed";
-  await finishCodexTask(config, task.id, status, result);
+  const { status, result } = await finishCodexTask(config, task, execution);
   await writeAudit(config, {
     timestamp: new Date().toISOString(),
     tool: "codex_worker_run",
@@ -72,6 +71,7 @@ export async function processNextCodexTask(
     summary: {
       taskId: task.id,
       title: task.title,
+      status,
       exitCode: result.exitCode,
       timedOut: result.timedOut,
       truncated: result.truncated,
@@ -120,7 +120,19 @@ async function runCodexTask(config: RuntimeConfig, task: CodexTask): Promise<Non
   const startedAt = new Date().toISOString();
   let result: SpawnWithInputResult;
   try {
-    result = await spawnWithInput(
+    const latest = await readCodexTask(config, task.id);
+    if (latest.status !== "running" || latest.claimId !== task.claimId) {
+      throw new Error("Codex task is no longer held by this worker claim");
+    }
+    result = latest.cancellation ? {
+      code: null,
+      signal: null,
+      stdout: "",
+      stderr: "",
+      timedOut: false,
+      truncated: false,
+      canceled: true
+    } : await spawnWithInput(
       config.codexHandoff.codexCommand,
       config.codexHandoff.codexArgs,
       prompt,
@@ -164,7 +176,7 @@ async function runCodexTask(config: RuntimeConfig, task: CodexTask): Promise<Non
     `Signal: ${result.signal ?? ""}`,
     `Timed out: ${result.timedOut}`,
     `Truncated: ${result.truncated}`,
-    `Canceled: ${result.canceled}`,
+    `Cancellation observed by worker: ${result.canceled}`,
     `Changed files: ${changedFiles.join(", ") || "none detected"}`,
     git?.diffStat ? `Diff stat:\n${git.diffStat}` : "Diff stat: none",
     "",

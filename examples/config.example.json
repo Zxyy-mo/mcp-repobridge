@@ -97,10 +97,10 @@
     "codexCommand": "codex",
     "codexArgs": [
       "exec",
+      "-c",
+      "approval_policy=\"never\"",
       "--sandbox",
       "workspace-write",
-      "--ask-for-approval",
-      "never",
       "--json",
       "-"
     ],

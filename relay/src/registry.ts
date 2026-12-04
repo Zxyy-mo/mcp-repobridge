@@ -2,8 +2,8 @@
 // idFromName("registry"), see worker.ts's getRegistryStub) that holds shared relay state:
 //
 //   1. List every connector that exists, for the admin console.
-//   2. Hold the single admin user's login sessions and brute-force lockout
-//      counter and shared request quotas.
+//   2. Hold the single admin user's login sessions and the separate login and
+//      OAuth consent password budgets, plus shared request quotas.
 //   3. Hold the relay signing keys and issue access tokens via internal RPC.
 //
 // The connector index is best-effort. The
@@ -31,6 +31,8 @@ export type LoginLockState = { locked: boolean; retryAfterMs: number };
 
 const LOGIN_FAILURE_LIMIT = 5;
 const LOGIN_LOCKOUT_MS = 5 * 60 * 1000;
+const CONSENT_FAILURE_LIMIT = 10;
+const CONSENT_FAILURE_WINDOW_MS = 5 * 60 * 1000;
 const RATE_LIMIT_WINDOW_MS = 60_000;
 const RATE_LIMITS = {
   "admin-bearer": { ip: 120, global: 600 },
@@ -100,6 +102,11 @@ export class ConnectorRegistry extends DurableObject<unknown> {
         )
       `);
       ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS oauth_consent_password_state (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          failure_count INTEGER NOT NULL,
+          expires_at INTEGER NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS request_rate_limits (
           bucket TEXT PRIMARY KEY,
           request_count INTEGER NOT NULL,
@@ -269,10 +276,38 @@ export class ConnectorRegistry extends DurableObject<unknown> {
   }
 
   async recordLoginSuccess(): Promise<void> {
-    this.ctx.storage.sql.exec(
-      `INSERT INTO login_state (id, failure_count, locked_until) VALUES (1, 0, NULL)
-       ON CONFLICT(id) DO UPDATE SET failure_count = 0, locked_until = NULL`
-    );
+    const sql = this.ctx.storage.sql;
+    this.ctx.storage.transactionSync(() => {
+      sql.exec(`INSERT INTO login_state (id, failure_count, locked_until) VALUES (1, 0, NULL)
+        ON CONFLICT(id) DO UPDATE SET failure_count = 0, locked_until = NULL`);
+      // An authenticated console sign-in can restore OAuth approval even if
+      // the public consent endpoint has exhausted the shared password budget.
+      sql.exec("DELETE FROM oauth_consent_password_state WHERE id = 1");
+    });
+  }
+
+  async recordConsentPasswordAttempt(passwordMatches: boolean): Promise<number> {
+    const storage = this.ctx.storage;
+    return storage.transactionSync(() => {
+      const now = Date.now();
+      const sql = storage.sql;
+      const stored = sql.exec<{ failure_count: number; expires_at: number }>(
+        "SELECT failure_count, expires_at FROM oauth_consent_password_state WHERE id = 1"
+      ).toArray()[0];
+      const current = stored && stored.expires_at > now ? stored : undefined;
+      if (current && current.failure_count >= CONSENT_FAILURE_LIMIT) {
+        return Math.ceil((current.expires_at - now) / 1000);
+      }
+      if (passwordMatches) return 0;
+
+      // Every connector uses the same approval password. Starting the window
+      // on the first failure gives retries a fixed expiry, even during lockout.
+      const failures = (current?.failure_count ?? 0) + 1;
+      const expiresAt = current?.expires_at ?? now + CONSENT_FAILURE_WINDOW_MS;
+      sql.exec(`INSERT INTO oauth_consent_password_state (id, failure_count, expires_at) VALUES (1, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET failure_count = excluded.failure_count, expires_at = excluded.expires_at`, failures, expiresAt);
+      return failures >= CONSENT_FAILURE_LIMIT ? Math.ceil((expiresAt - now) / 1000) : 0;
+    });
   }
 
   private loadLoginState(): LoginStateRow {

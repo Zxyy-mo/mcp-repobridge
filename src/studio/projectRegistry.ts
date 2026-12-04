@@ -4,6 +4,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
+import { SafetyModeSchema } from "../config/config.js";
 import {
   DEFAULT_MCP_PORT,
   type ClientPreset,
@@ -21,11 +22,7 @@ const ClientPresetSchema = z.enum([
   "chatgpt"
 ]);
 
-const SafetyModeSchema = z.enum([
-  "read-only-sandbox",
-  "read-only-strict",
-  "sandbox-plus-handoff"
-]);
+
 
 const TunnelModeSchema = z.enum(["none", "local", "external", "cloudflare", "worker-relay"]);
 const RelayAuthModeSchema = z.enum(["bearer", "oauth"]);

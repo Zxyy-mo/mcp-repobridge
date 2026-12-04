@@ -7,6 +7,9 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
+import { WorkspaceEditService } from "../workspaceEdit/service.js";
+import { StructuredToolError } from "../policy/errors.js";
+import { SafetyModeSchema } from "../config/config.js";
 import {
   DEFAULT_MCP_PORT,
   REPO_ROOT,
@@ -40,6 +43,7 @@ import {
   type StudioProjectRecord
 } from "./projectRegistry.js";
 import { secretEquals } from "../utils/secretEquals.js";
+import { readJsonRequestBody, RequestBodyError } from "../server/requestBody.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -81,7 +85,7 @@ const ProjectRootSchema = z.object({
 const BridgeStartRequestSchema = z.object({
   projectRoot: z.string().min(1).max(4096),
   clientPreset: z.enum(["gemini-superassistant", "gemini-devmode", "local-cli", "chatgpt"]).optional(),
-  safetyMode: z.enum(["read-only-sandbox", "read-only-strict", "sandbox-plus-handoff"]).optional(),
+  safetyMode: SafetyModeSchema.optional(),
   tunnel: z.enum(["none", "local", "external", "cloudflare", "worker-relay"]).default("none"),
   port: z.number().int().min(1).max(65535).optional(),
   publicBaseUrl: z.string().url().optional().or(z.literal("")),
@@ -122,7 +126,7 @@ const AddProjectSchema = z.object({
   projectRoot: z.string().min(1).max(4096),
   port: z.number().int().min(1).max(65535).optional(),
   clientPreset: z.enum(["gemini-superassistant", "gemini-devmode", "local-cli", "chatgpt"]).optional(),
-  safetyMode: z.enum(["read-only-sandbox", "read-only-strict", "sandbox-plus-handoff"]).optional(),
+  safetyMode: SafetyModeSchema.optional(),
   tunnel: z.enum(["none", "local", "external", "cloudflare", "worker-relay"]).optional(),
   publicBaseUrl: z.string().url().optional().or(z.literal("")),
   relayBaseUrl: z.string().url().optional().or(z.literal("")),
@@ -144,7 +148,7 @@ const UpdateProjectSchema = z.object({
   name: z.string().min(1).max(120).optional(),
   port: z.number().int().min(1).max(65535).optional(),
   clientPreset: z.enum(["gemini-superassistant", "gemini-devmode", "local-cli", "chatgpt"]).optional(),
-  safetyMode: z.enum(["read-only-sandbox", "read-only-strict", "sandbox-plus-handoff"]).optional(),
+  safetyMode: SafetyModeSchema.optional(),
   tunnel: z.enum(["none", "local", "external", "cloudflare", "worker-relay"]).optional(),
   publicBaseUrl: z.string().url().optional().or(z.literal("")),
   relayBaseUrl: z.string().url().optional().or(z.literal("")),
@@ -304,7 +308,9 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
     } catch (error) {
       if (!res.headersSent) {
         const message = error instanceof Error ? error.message : String(error);
-        const status = error instanceof StudioHttpError ? error.statusCode : 500;
+        const status = error instanceof RequestBodyError ? error.status
+          : error instanceof StudioHttpError ? error.statusCode : 500;
+        if (status === 413) res.setHeader("Connection", "close");
         sendJson(res, status, { error: message });
       } else {
         res.end();
@@ -365,6 +371,9 @@ function safetyModePolicyOverrides(
   if (safetyMode === "read-only-sandbox") {
     return { allowExec: true, codexHandoff: false };
   }
+  if (safetyMode === "workspace-direct-edit") {
+    return { allowExec: true, codexHandoff: false, hostMcpEnabled: false };
+  }
   if (safetyMode === "sandbox-plus-handoff") {
     return { allowExec: true, codexHandoff: true };
   }
@@ -420,7 +429,7 @@ async function handleApiRequest(context: {
     sendJson(res, 200, {
       authenticated,
       defaultProjectRoot,
-      version: "0.2.0",
+      version: "0.3.0",
       studioPort: boundPort,
       mcpDefaultPort: DEFAULT_MCP_PORT,
       ...(authenticated && configuredTrustedRelayUrls[0]
@@ -431,7 +440,7 @@ async function handleApiRequest(context: {
   }
 
   if (pathname === "/api/session/login" && method === "POST") {
-    const body = LoginSchema.safeParse(await readJsonBody(req));
+    const body = LoginSchema.safeParse(await readJsonRequestBody(req, MAX_STUDIO_BODY_BYTES, {}));
     const accepted = context.attemptLogin(
       res,
       () => body.success && secretEquals(body.data.token.trim(), bootstrapToken),
@@ -461,7 +470,7 @@ async function handleApiRequest(context: {
   }
 
   if (pathname === "/api/environment/inspect" && method === "POST") {
-    const body = ProjectRootSchema.parse(await readJsonBody(req));
+    const body = await readApiBody(req, ProjectRootSchema);
     const inspection = await inspectEnvironment(body.projectRoot, { includeSecret: true });
     const snippets = generateClientSnippets(inspection.status, {
       projectRoot: inspection.projectRoot,
@@ -470,6 +479,7 @@ async function handleApiRequest(context: {
     sendJson(res, 200, {
       inspection: {
         ...inspection,
+        directEditAvailable: supportsDirectEdit(inspection.projectRoot),
         status: statusForClient(inspection.status, Boolean(body.includeSecrets))
       },
       snippets
@@ -493,7 +503,7 @@ async function handleApiRequest(context: {
   }
 
   if (pathname === "/api/bridge/start" && method === "POST") {
-    const parsed = BridgeStartRequestSchema.parse(await readJsonBody(req));
+    const parsed = await readApiBody(req, BridgeStartRequestSchema);
     const safetyOverrides = safetyModePolicyOverrides(parsed.safetyMode);
     const approvedRelayUrls = [
       ...configuredTrustedRelayUrls,
@@ -566,7 +576,7 @@ async function handleApiRequest(context: {
   }
 
   if (pathname === "/api/bridge/stop" && method === "POST") {
-    const body = ProjectRootSchema.parse(await readJsonBody(req));
+    const body = await readApiBody(req, ProjectRootSchema);
     const result = await stopBridge({ projectRoot: body.projectRoot });
     const fullStatus = await getBridgeStatus({ projectRoot: body.projectRoot, includeSecret: true });
     const snippets = generateClientSnippets(fullStatus, {
@@ -582,7 +592,7 @@ async function handleApiRequest(context: {
   }
 
   if (pathname === "/api/bridge/rotate" && method === "POST") {
-    const body = RotateRequestSchema.parse(await readJsonBody(req));
+    const body = await readApiBody(req, RotateRequestSchema);
     const approvedRelayUrls = [
       ...configuredTrustedRelayUrls,
       ...(body.approveRelayBaseUrl && body.relayBaseUrl ? [body.relayBaseUrl] : [])
@@ -608,7 +618,7 @@ async function handleApiRequest(context: {
   }
 
   if (pathname === "/api/relay/oauth/status" && method === "POST") {
-    const body = RelayOAuthAdminRequestSchema.parse(await readJsonBody(req));
+    const body = await readApiBody(req, RelayOAuthAdminRequestSchema);
     const approvedRelayUrls = [
       ...configuredTrustedRelayUrls,
       ...(body.approveRelayBaseUrl && body.relayBaseUrl ? [body.relayBaseUrl] : [])
@@ -626,7 +636,7 @@ async function handleApiRequest(context: {
   }
 
   if (pathname === "/api/relay/oauth/static-client" && method === "POST") {
-    const body = RelayStaticOAuthClientRequestSchema.parse(await readJsonBody(req));
+    const body = await readApiBody(req, RelayStaticOAuthClientRequestSchema);
     const approvedRelayUrls = [
       ...configuredTrustedRelayUrls,
       ...(body.approveRelayBaseUrl && body.relayBaseUrl ? [body.relayBaseUrl] : [])
@@ -647,7 +657,7 @@ async function handleApiRequest(context: {
   }
 
   if (pathname === "/api/relay/oauth/static-client/delete" && method === "POST") {
-    const body = RelayOAuthAdminRequestSchema.parse(await readJsonBody(req));
+    const body = await readApiBody(req, RelayOAuthAdminRequestSchema);
     const approvedRelayUrls = [
       ...configuredTrustedRelayUrls,
       ...(body.approveRelayBaseUrl && body.relayBaseUrl ? [body.relayBaseUrl] : [])
@@ -665,7 +675,7 @@ async function handleApiRequest(context: {
   }
 
   if (pathname === "/api/relay/oauth/revoke" && method === "POST") {
-    const body = RelayOAuthRevokeRequestSchema.parse(await readJsonBody(req));
+    const body = await readApiBody(req, RelayOAuthRevokeRequestSchema);
     const approvedRelayUrls = [
       ...configuredTrustedRelayUrls,
       ...(body.approveRelayBaseUrl && body.relayBaseUrl ? [body.relayBaseUrl] : [])
@@ -727,7 +737,7 @@ async function handleApiRequest(context: {
   }
 
   if (pathname === "/api/projects" && method === "POST") {
-    const body = AddProjectSchema.parse(await readJsonBody(req));
+    const body = await readApiBody(req, AddProjectSchema);
     const added = await registry.add(
       {
         name: body.name,
@@ -805,10 +815,36 @@ async function handleApiRequest(context: {
     return;
   }
 
+  const editHistory = /^\/api\/projects\/([A-Za-z0-9_-]+)\/workspace-edits(?:\/([A-Za-z0-9_-]{1,100}))?$/.exec(pathname);
+  if (editHistory && (method === "GET" || method === "POST")) {
+    const project = await registry.findById(editHistory[1]);
+    if (!project) throw new StudioHttpError(404, "未找到项目");
+    const edits = new WorkspaceEditService(project.projectRoot);
+    const changeId = editHistory[2];
+    try {
+      if (method === "GET") {
+        sendJson(res, 200, changeId ? await edits.detail(changeId) : await edits.list());
+      } else if (changeId) {
+        const body = await readApiBody(req, z.object({ operationId: z.string().regex(/^[A-Za-z0-9_-]{1,100}$/) }));
+        sendJson(res, 200, await edits.undo(changeId, body.operationId));
+      } else {
+        throw new StudioHttpError(400, "缺少撤销目标");
+      }
+    } catch (error) {
+      if (error instanceof StructuredToolError) {
+        throw new StudioHttpError(error.toolCode === "EDIT_NOT_FOUND" ? 404 : 409, error.message);
+      }
+      throw error;
+    } finally {
+      await edits.close();
+    }
+    return;
+  }
+
   const projectIdMatch = /^\/api\/projects\/([A-Za-z0-9_-]+)$/.exec(pathname);
   if (projectIdMatch && method === "PATCH") {
     const projectId = projectIdMatch[1];
-    const body = UpdateProjectSchema.parse(await readJsonBody(req));
+    const body = await readApiBody(req, UpdateProjectSchema);
     const updated = await registry.update(
       projectId,
       {
@@ -844,7 +880,7 @@ async function handleApiRequest(context: {
     }
     if (stopIfRunning) {
       const currentStatus = await getBridgeStatus({ projectRoot: existing.projectRoot });
-      if (currentStatus.running) {
+      if (currentStatus.running || currentStatus.legacyBridge) {
         await stopBridge({ projectRoot: existing.projectRoot }).catch(() => undefined);
       }
     }
@@ -860,13 +896,16 @@ async function handleApiRequest(context: {
   }
 
   if (pathname === "/api/snippets/export" && method === "POST") {
-    const body = ExportSnippetSchema.parse(await readJsonBody(req));
+    const body = await readApiBody(req, ExportSnippetSchema);
     const { projectRoot, stateDir } = resolveStatePaths({ projectRoot: body.projectRoot });
     const stat = await fs.stat(projectRoot).catch(() => undefined);
     if (!stat?.isDirectory()) {
       throw new StudioHttpError(400, `Project root is not a valid directory: ${projectRoot}`);
     }
     const fullStatus = await getBridgeStatus({ projectRoot, includeSecret: true });
+    if (fullStatus.legacyBridge) {
+      throw new StudioHttpError(409, "请先停止旧版服务，再使用当前配置启动后导出。");
+    }
     if (body.target === "superassistant-stdio" && !fullStatus.configPath) {
       throw new StudioHttpError(
         400,
@@ -894,7 +933,7 @@ async function handleApiRequest(context: {
   }
 
   if (pathname === "/api/snippets/export-multi" && method === "POST") {
-    const body = MultiExportSchema.parse(await readJsonBody(req));
+    const body = await readApiBody(req, MultiExportSchema);
     const allProjects = await registry.listOrSeed(defaultProjectRoot, boundPort);
     const filterSet = body.projectIds && body.projectIds.length > 0 ? new Set(body.projectIds) : undefined;
     const entries: MultiProjectSnippetEntry[] = [];
@@ -935,6 +974,15 @@ async function handleApiRequest(context: {
   }
 
   sendJson(res, 404, { error: "API route not found." });
+}
+
+function supportsDirectEdit(root: string): boolean {
+  try {
+    new WorkspaceEditService(root);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 async function enrichProjectRecord(record: StudioProjectRecord) {
@@ -1133,7 +1181,11 @@ function readCookie(req: IncomingMessage, name: string): string | undefined {
     const eqIndex = trimmed.indexOf("=");
     if (eqIndex <= 0) continue;
     if (trimmed.slice(0, eqIndex) === name) {
-      return decodeURIComponent(trimmed.slice(eqIndex + 1));
+      try {
+        return decodeURIComponent(trimmed.slice(eqIndex + 1));
+      } catch {
+        return undefined;
+      }
     }
   }
   return undefined;
@@ -1159,23 +1211,14 @@ function sha256Hex(value: string): string {
   return createHash("sha256").update(value).digest("hex");
 }
 
-async function readJsonBody(req: IncomingMessage): Promise<unknown> {
-  const chunks: Buffer[] = [];
-  let totalBytes = 0;
-  for await (const chunk of req) {
-    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    totalBytes += buffer.length;
-    if (totalBytes > MAX_STUDIO_BODY_BYTES) {
-      throw new StudioHttpError(413, "Request body exceeds Studio size limit.");
-    }
-    chunks.push(buffer);
+async function readApiBody<T>(req: IncomingMessage, schema: z.ZodType<T>): Promise<T> {
+  const parsed = schema.safeParse(await readJsonRequestBody(req, MAX_STUDIO_BODY_BYTES, {}));
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    const location = issue?.path.length ? ` (${issue.path.join(".")})` : "";
+    throw new StudioHttpError(400, `Invalid request${location}. ${issue?.message ?? ""}`.trim());
   }
-  if (chunks.length === 0) return {};
-  try {
-    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
-  } catch {
-    throw new StudioHttpError(400, "Invalid JSON request body.");
-  }
+  return parsed.data;
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {

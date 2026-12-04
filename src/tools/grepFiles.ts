@@ -77,6 +77,7 @@ export async function grepFilesTool(
     const workspaceRoot = await fs.realpath(config.workspace.root);
     const searchRoot = await resolveWorkspacePath(workspaceRoot, input.path ?? ".", {
       denySecretsRead: config.policy.denySecretsRead,
+      directEdit: config.safetyMode === "workspace-direct-edit",
       followSymlinks: false
     });
     const stat = await fs.lstat(searchRoot);
@@ -123,7 +124,7 @@ export async function grepFilesTool(
       let buffer: Buffer;
       let fileTruncated: boolean;
       try {
-        const handle = await openRegularFile(absolutePath, { root: workspaceRoot });
+        const handle = await openRegularFile(absolutePath, { root: workspaceRoot, singleLink: config.safetyMode === "workspace-direct-edit" });
         try {
           const fileStat = await handle.stat();
           const bytesToRead = Math.min(fileStat.size, maxBytes);

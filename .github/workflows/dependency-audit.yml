@@ -1,0 +1,49 @@
+name: Dependency audit
+
+on:
+  pull_request:
+    paths:
+      - '**/package.json'
+      - '**/package-lock.json'
+      - '**/.npmrc'
+      - '.github/workflows/dependency-audit.yml'
+      - 'scripts/check_dependency_locks.mjs'
+  push:
+    branches: [main]
+    paths:
+      - '**/package.json'
+      - '**/package-lock.json'
+      - '**/.npmrc'
+      - '.github/workflows/dependency-audit.yml'
+      - 'scripts/check_dependency_locks.mjs'
+  schedule:
+    - cron: '32 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  npm-audit:
+    name: npm audit (${{ matrix.directory }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        directory: ['.', studio, relay, relay/console]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24.23.0'
+          package-manager-cache: false
+      - name: Verify dependency pins and tarball sources
+        run: node scripts/check_dependency_locks.mjs "${{ matrix.directory }}"
+      - name: Audit production and development dependencies
+        working-directory: ${{ matrix.directory }}
+        run: npm audit --audit-level=high --registry=https://registry.npmjs.org/
+      - name: Verify locked installation
+        working-directory: ${{ matrix.directory }}
+        run: npm ci --ignore-scripts --no-audit --strict-peer-deps --registry=https://registry.npmjs.org/

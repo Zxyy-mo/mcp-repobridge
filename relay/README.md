@@ -13,13 +13,13 @@ never requires installing Wrangler or downloading `workerd`.
 ## Install
 
 ```bash
-npm install
-npm install --prefix console
+npm ci
+npm ci --prefix console
 ```
 
 Two separate npm projects: this one (the Worker + Durable Objects) and
 `console/` (the React admin UI it serves). Building or deploying from here
-builds the console automatically; you only need `npm install --prefix
+builds the console automatically; you only need `npm ci --prefix
 console` once up front so its own dependencies exist.
 
 ## Develop locally
@@ -62,7 +62,7 @@ to `http://127.0.0.1:8787` (wrangler's default port), so open
 npm test
 ```
 
-Runs against a real Workers runtime via `@cloudflare/vitest-pool-workers`
+Runs against a real Workers runtime via `@cloudflare/vitest-plugin`
 (not a mock): connector provision/rotate/revoke/attach flows, an end-to-end
 WebSocket proxy round trip with a fake runner, the `ConnectorRegistry`
 Durable Object in isolation, and the admin console's login/session/lockout

@@ -7,7 +7,8 @@ export type ClientPreset =
 export type SafetyMode =
   | "read-only-sandbox"
   | "read-only-strict"
-  | "sandbox-plus-handoff";
+  | "sandbox-plus-handoff"
+  | "workspace-direct-edit";
 
 export type TunnelMode = "none" | "cloudflare" | "worker-relay" | "external";
 export type RelayAuthMode = "bearer" | "oauth";
@@ -49,6 +50,7 @@ export type BridgeConfigSummary = {
 
 export type BridgeStatusSnapshot = {
   running: boolean;
+  legacyBridge?: true;
   runtimePid?: number;
   tunnelRunning?: boolean;
   tunnelPid?: number;
@@ -76,6 +78,7 @@ export type BridgeStatusSnapshot = {
 };
 
 export type EnvironmentInspection = {
+  directEditAvailable?: boolean;
   projectRoot: string;
   exists: boolean;
   isDirectory: boolean;
@@ -448,5 +451,33 @@ export function revokeRelayOAuthGrantApi(
   return apiRequest("/api/relay/oauth/revoke", {
     method: "POST",
     body: JSON.stringify(payload)
+  });
+}
+
+export type WorkspaceChange = {
+  changeId: string;
+  createdAt: number;
+  status: "applied" | "interrupted" | "rolled_back";
+  changes: { path: string; action: "create" | "modify" | "delete"; sha256: string | null }[];
+  conflicts?: string[];
+};
+
+export type WorkspaceChangeDetail = {
+  change: WorkspaceChange;
+  files: { path: string; before: string | null; after: string | null; beforeTruncated: boolean; afterTruncated: boolean }[];
+};
+
+export function listWorkspaceEdits(projectId: string) {
+  return apiRequest<{ history: WorkspaceChange[] }>(`/api/projects/${encodeURIComponent(projectId)}/workspace-edits`);
+}
+
+export function getWorkspaceEdit(projectId: string, changeId: string) {
+  return apiRequest<WorkspaceChangeDetail>(`/api/projects/${encodeURIComponent(projectId)}/workspace-edits/${encodeURIComponent(changeId)}`);
+}
+
+export function undoWorkspaceEdit(projectId: string, changeId: string, operationId: string) {
+  return apiRequest<WorkspaceChange>(`/api/projects/${encodeURIComponent(projectId)}/workspace-edits/${encodeURIComponent(changeId)}`, {
+    method: "POST",
+    body: JSON.stringify({ operationId })
   });
 }

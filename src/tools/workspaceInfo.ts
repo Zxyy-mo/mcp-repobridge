@@ -11,6 +11,8 @@ export async function workspaceInfoTool(config: RuntimeConfig) {
       sessionTtlMs: config.server.sessionTtlMs
     },
     workspaceRoot: config.workspace.root,
+    safetyMode: config.safetyMode,
+    hostWrite: config.safetyMode === "workspace-direct-edit",
     containerPath: config.workspace.containerPath,
     sandboxWorkspaceMode: "filtered-ephemeral-copy",
     defaultMountMode: config.workspace.defaultMountMode,

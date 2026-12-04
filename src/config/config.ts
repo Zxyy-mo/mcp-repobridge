@@ -4,8 +4,10 @@ import { z } from "zod";
 
 const ENV_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const EXTENSION_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/;
+const DEFAULT_CODEX_ARGS = ["exec", "-c", 'approval_policy="never"', "--sandbox", "workspace-write", "--json", "-"];
+const LEGACY_DEFAULT_CODEX_ARGS = ["exec", "--sandbox", "workspace-write", "--ask-for-approval", "never", "--json", "-"];
 
-export const SafetyModeSchema = z.enum(["read-only-sandbox", "read-only-strict", "sandbox-plus-handoff"]);
+export const SafetyModeSchema = z.enum(["read-only-sandbox", "read-only-strict", "sandbox-plus-handoff", "workspace-direct-edit"]);
 
 const ExtensionsSchema = z.object({
   enabled: z.boolean().default(false),
@@ -102,6 +104,7 @@ export const ConfigSchema = z.object({
   }),
   workspace: z.object({
     root: z.string(),
+    directEditIdentity: z.tuple([z.string().regex(/^\d+$/), z.string().regex(/^\d+$/)]).optional(),
     containerPath: z.string().default("/workspace"),
     defaultMountMode: z.enum(["ro", "rw"]).default("ro"),
     maxReadBytes: z.number().int().positive().default(1048576),
@@ -157,15 +160,7 @@ export const ConfigSchema = z.object({
     cancellationGraceMs: z.number().int().positive().default(2000),
     failOnContextDrift: z.boolean().default(true),
     codexCommand: z.string().min(1).default("codex"),
-    codexArgs: z.array(z.string()).default([
-      "exec",
-      "--sandbox",
-      "workspace-write",
-      "--ask-for-approval",
-      "never",
-      "--json",
-      "-"
-    ]),
+    codexArgs: z.array(z.string()).default(() => [...DEFAULT_CODEX_ARGS]),
     allowedEnvKeys: z.array(z.string()).default([
       "PATH",
       "HOME",
@@ -181,7 +176,12 @@ export const ConfigSchema = z.object({
       "CODEX_HOME"
     ]),
     allowedEnvPrefixes: z.array(z.string()).default(["CODEX_"])
-  }).default({
+  }).transform((handoff) => {
+    const { codexCommand, codexArgs } = handoff;
+    const isLegacyDefault = codexCommand === "codex" && codexArgs.length === LEGACY_DEFAULT_CODEX_ARGS.length &&
+      codexArgs.every((arg, index) => arg === LEGACY_DEFAULT_CODEX_ARGS[index]);
+    return isLegacyDefault ? { ...handoff, codexArgs: [...DEFAULT_CODEX_ARGS] } : handoff;
+  }).default(() => ({
     enabled: false,
     maxPromptBytes: 24000,
     maxResultBytes: 200000,
@@ -194,15 +194,7 @@ export const ConfigSchema = z.object({
     cancellationGraceMs: 2000,
     failOnContextDrift: true,
     codexCommand: "codex",
-    codexArgs: [
-      "exec",
-      "--sandbox",
-      "workspace-write",
-      "--ask-for-approval",
-      "never",
-      "--json",
-      "-"
-    ],
+    codexArgs: [...DEFAULT_CODEX_ARGS],
     allowedEnvKeys: [
       "PATH",
       "HOME",
@@ -218,7 +210,7 @@ export const ConfigSchema = z.object({
       "CODEX_HOME"
     ],
     allowedEnvPrefixes: ["CODEX_"]
-  }),
+  })),
   relay: z.object({
     enabled: z.boolean().default(false),
     authMode: z.enum(["bearer", "oauth"]).default("bearer"),
@@ -265,7 +257,24 @@ export function enforceSafetyMode<T extends {
   codexHandoff: { enabled: boolean };
   extensions: { hostMcpEnabled: boolean };
   audit: { enabled: boolean };
+  sandbox?: { network: string; user: string; readOnlyRootfs: boolean; tmpfs: string[] };
 }>(config: T): T {
+  if (config.safetyMode === "workspace-direct-edit") {
+    return {
+      ...config,
+      policy: { ...config.policy, denySecretsRead: true },
+      ...(config.sandbox ? { sandbox: {
+        ...config.sandbox,
+        network: "none",
+        user: "1000:1000",
+        readOnlyRootfs: true,
+        tmpfs: ["/tmp:rw,nosuid,nodev,size=512m"]
+      } } : {}),
+      codexHandoff: { ...config.codexHandoff, enabled: false },
+      extensions: { ...config.extensions, hostMcpEnabled: false },
+      audit: { ...config.audit, enabled: true }
+    };
+  }
   if (config.safetyMode !== "read-only-strict") return config;
   return {
     ...config,
@@ -291,6 +300,12 @@ export async function loadConfig(configPath: string): Promise<RuntimeConfig> {
     throw new Error("workspace.root must be a directory");
   }
   const rootReal = await fs.realpath(root);
+  if (parsed.safetyMode === "workspace-direct-edit") {
+    const relative = path.relative(rootReal, await fs.realpath(configPath));
+    if (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)) {
+      throw new Error("Direct editing requires trusted runtime configuration outside the writable workspace");
+    }
+  }
   const extensionNames = parsed.extensions.mcpServers.map((server) => server.name);
   if (new Set(extensionNames).size !== extensionNames.length) {
     throw new Error("extensions.mcpServers names must be unique");

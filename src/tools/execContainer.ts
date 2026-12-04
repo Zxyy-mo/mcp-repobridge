@@ -1,3 +1,4 @@
+import type { PersistOptions, WorkspaceEditService } from "../workspaceEdit/service.js";
 import path from "node:path/posix";
 import type { RuntimeConfig } from "../config/config.js";
 import { validateCommand } from "../policy/commandPolicy.js";
@@ -13,12 +14,17 @@ export async function execContainerTool(
     timeoutMs?: number;
     yieldMs?: number;
     projectTask?: { name: string; kind: string; source: string };
-  }
+  } & PersistOptions,
+  edits?: WorkspaceEditService,
+  confirmPublication?: () => Promise<void>
 ) {
   if (!config.policy.allowExec) {
     throw new PolicyError("exec_container is disabled by policy");
   }
 
+  if ((input.persistPaths || input.operationId) && (!edits || !input.persistPaths || !input.operationId)) {
+    throw new PolicyError("Saving command output requires direct edit mode, persistPaths and operationId");
+  }
   const started = Date.now();
   try {
     validateCommand(input.command, {
@@ -36,7 +42,8 @@ export async function execContainerTool(
       workdir: safeWorkdir,
       timeoutMs,
       yieldMs: input.yieldMs,
-      projectTask: input.projectTask
+      projectTask: input.projectTask,
+      direct: edits ? { edits, paths: input.persistPaths, operationId: input.operationId, confirmPublication } : undefined
     });
     const exitCode = "code" in result ? result.code : undefined;
     const stdout = "stdout" in result ? result.stdout : "";
@@ -46,7 +53,7 @@ export async function execContainerTool(
       timestamp: new Date().toISOString(),
       tool: "exec_container",
       action: "allow",
-      summary: { commandPreview: input.command.slice(0, 120), workdir: safeWorkdir, autoStarted },
+      summary: { commandPreview: edits ? undefined : input.command.slice(0, 120), workdir: safeWorkdir, autoStarted },
       durationMs: Date.now() - started,
       exitCode,
       stdoutBytes: Buffer.byteLength(stdout),
@@ -60,7 +67,7 @@ export async function execContainerTool(
       tool: "exec_container",
       action: "deny",
       summary: {
-        commandPreview: input.command.slice(0, 120),
+        commandPreview: edits ? undefined : input.command.slice(0, 120),
         reason: error instanceof Error ? error.message : String(error)
       },
       durationMs: Date.now() - started

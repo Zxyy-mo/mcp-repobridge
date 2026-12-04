@@ -1,5 +1,7 @@
 import http from "node:http";
+import { once } from "node:events";
 import { afterEach, describe, expect, it } from "vitest";
+import { readBoundedResponseBytes } from "../src/net/boundedResponse.js";
 import {
   createProxyWebSocketAgent,
   formatNetworkError,
@@ -88,5 +90,42 @@ describe("envProxy", () => {
     const inner = Object.assign(new Error("connect ETIMEDOUT 104.21.0.1:443"), { code: "ETIMEDOUT" });
     const outer = new TypeError("fetch failed", { cause: inner });
     expect(formatNetworkError(outer)).toContain("ETIMEDOUT");
+  });
+
+  it("returns proxied headers before the body ends and cancels abandoned reads", async () => {
+    let finishResponse!: () => void;
+    let notifyClosed: (() => void) | undefined;
+    const proxyServer = http.createServer((_req, res) => {
+      finishResponse = () => res.end("after");
+      const notify = notifyClosed;
+      res.once("close", () => notify?.());
+      res.writeHead(200);
+      res.write("before");
+    });
+    servers.push(proxyServer);
+    proxyServer.listen(0, "127.0.0.1");
+    await once(proxyServer, "listening");
+    const address = proxyServer.address() as { port: number };
+    process.env.HTTP_PROXY = `http://127.0.0.1:${address.port}`;
+    process.env.NO_PROXY = "";
+
+    const response = await proxyAwareFetch("http://relay.example.invalid/stream", { signal: AbortSignal.timeout(2000) });
+    finishResponse();
+    expect(await response.text()).toBe("beforeafter");
+
+    const closed = new Promise<void>((resolve) => { notifyClosed = resolve; });
+    const abandoned = await proxyAwareFetch("http://relay.example.invalid/stream", { signal: AbortSignal.timeout(2000) });
+    await abandoned.body?.cancel();
+    await closed;
+  });
+
+  it("cancels a response as soon as its byte budget is reached", async () => {
+    let canceled = false;
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) { controller.enqueue(new Uint8Array(5)); },
+      cancel() { canceled = true; }
+    });
+    await expect(readBoundedResponseBytes(new Response(body), 4)).rejects.toThrow("4 byte limit");
+    expect(canceled).toBe(true);
   });
 });

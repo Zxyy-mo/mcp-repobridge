@@ -53,6 +53,8 @@ import {
   buildWwwAuthenticateHeader,
   matchOAuthAdminRoute,
   matchOAuthRoute,
+  OAuthError,
+  readJsonObject,
   resolveCanonicalOrigin,
   type ConnectorAuthMode
 } from "./oauth.js";
@@ -172,10 +174,15 @@ export class RelayConnector extends DurableObject<Env> {
 
     const adminMatch = url.pathname.match(/^\/admin\/connectors\/([^/]+)$/);
     if (adminMatch) {
-      if (request.method === "POST") return this.handleProvision(request, adminMatch[1]);
       if (request.method === "DELETE") return this.handleRevoke(adminMatch[1]);
       if (request.method === "GET") return this.handleStatus();
-      if (request.method === "PATCH") return this.handlePatch(request, adminMatch[1]);
+      try {
+        if (request.method === "POST") return await this.handleProvision(request, adminMatch[1]);
+        if (request.method === "PATCH") return await this.handlePatch(request, adminMatch[1]);
+      } catch (error) {
+        if (error instanceof OAuthError) return jsonResponse(error.status, { error: error.message });
+        throw error;
+      }
     }
 
     const oauthAdmin = matchOAuthAdminRoute(url.pathname, request.method);
@@ -192,12 +199,12 @@ export class RelayConnector extends DurableObject<Env> {
     });
     if (storage.kv.get("pairingSecretHash")) return conflict();
 
-    const body = await readJsonBody(request);
-    if (body?.authMode !== undefined && !isConnectorAuthMode(body.authMode)) {
+    const body = await readJsonObject(request, true);
+    if (body.authMode !== undefined && !isConnectorAuthMode(body.authMode)) {
       return jsonResponse(400, { error: "Invalid authMode." });
     }
-    const label = typeof body?.label === "string" ? body.label.slice(0, 200) : null;
-    const authMode = body?.authMode ?? "bearer";
+    const label = typeof body.label === "string" ? body.label.slice(0, 200) : null;
+    const authMode = body.authMode ?? "bearer";
     const authGeneration = crypto.randomUUID();
     const pairingSecret = generatePairingSecret();
     const pairingSecretHash = await sha256Hex(pairingSecret);
@@ -213,9 +220,9 @@ export class RelayConnector extends DurableObject<Env> {
     const kv = storage.kv;
     const notFound = () => jsonResponse(404, { error: "Connector is not provisioned yet." });
     if (!kv.get("pairingSecretHash")) return notFound();
-    const body = await readJsonBody(request);
+    const body = await readJsonObject(request);
     if (!kv.get("pairingSecretHash")) return notFound();
-    if (!body || Array.isArray(body) || (body.label !== undefined && body.label !== null && typeof body.label !== "string")) {
+    if (body.label !== undefined && body.label !== null && typeof body.label !== "string") {
       return jsonResponse(400, { error: "Invalid connector update." });
     }
     if (body.authMode !== undefined && !isConnectorAuthMode(body.authMode)) {
@@ -433,6 +440,12 @@ export class RelayConnector extends DurableObject<Env> {
     }
     if (!verification.claims.scope.split(" ").includes("mcp")) {
       return oauthChallenge(origin, connectorId, "insufficient_scope");
+    }
+    if (request.method === "HEAD") {
+      return new Response(null, {
+        status: 204,
+        headers: { "Cache-Control": "no-store", "X-RepoBridge-Grant-Active": "1" }
+      });
     }
     return this.handleProxy(request, connectorId, { origin, generation, grantId: verification.claims.gid });
   }
@@ -866,17 +879,6 @@ function buildResponseHeaders(pairs: HeaderPair[]): Headers {
   headers.set("content-security-policy", "sandbox");
   headers.set("cache-control", "no-store");
   return headers;
-}
-
-async function readJsonBody(request: Request): Promise<Record<string, unknown> | null> {
-  try {
-    const text = await request.text();
-    if (!text) return null;
-    const parsed: unknown = JSON.parse(text);
-    return typeof parsed === "object" && parsed !== null ? (parsed as Record<string, unknown>) : null;
-  } catch {
-    return null;
-  }
 }
 
 function isConnectorAuthMode(value: unknown): value is ConnectorAuthMode {

@@ -39,6 +39,23 @@ describe("admin API", () => {
     expect(body.label).toBe("my project");
   });
 
+  it("rejects oversized or malformed connector bodies before changing state", async () => {
+    const connectorId = uniqueConnectorId();
+    const url = `http://relay.test/admin/connectors/${connectorId}`;
+    const headers = { Authorization: ADMIN, "Content-Type": "application/json" };
+    const oversized = JSON.stringify({ label: "é".repeat(8_192) });
+
+    expect((await SELF.fetch(url, { method: "POST", headers, body: oversized })).status).toBe(413);
+    expect((await SELF.fetch(url, { method: "POST", headers, body: "{" })).status).toBe(400);
+    const created = await provision(connectorId);
+    expect(created.label).toBeNull();
+
+    expect((await SELF.fetch(url, { method: "PATCH", headers, body: oversized })).status).toBe(413);
+    expect((await SELF.fetch(url, { method: "PATCH", headers, body: "[]" })).status).toBe(400);
+    const status = await SELF.fetch(url, { headers });
+    expect(await status.json()).toMatchObject({ label: null, authMode: "bearer" });
+  });
+
   it("refuses to provision the same connector twice", async () => {
     const connectorId = uniqueConnectorId();
     await provision(connectorId);

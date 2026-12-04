@@ -8,7 +8,7 @@
 MCP RepoBridge lets ChatGPT and other MCP clients inspect a project workspace
 without giving them a host shell.
 
-It exposes a small set of read-only repository tools, routes command execution
+It exposes repository tools with read-only access by default, routes command execution
 through a fixed Docker sandbox backed by a filtered disposable workspace, and
 can optionally hand implementation work off to a local Codex worker. It is
 intentionally smaller than a general agent
@@ -110,14 +110,14 @@ The runtime enforces boundaries in code rather than relying on prompts.
 Key defaults:
 
 - host shell execution is not exposed
-- host write/edit tools are not exposed
+- workspace edits are available through the opt-in direct edit mode
 - file access is restricted to a configured workspace root
 - path traversal and symlink escapes are rejected
 - secret-like paths such as `.env`, `.ssh`, `.aws`, `.gcloud`, and `.secure-mcp`
   are blocked by default
-- command execution goes through `docker exec` into a fixed container
-- the final container receives a filtered, disposable workspace copy instead
-  of the host workspace; secret-like paths are omitted and writes are discarded
+- command execution uses isolated Docker task containers
+- commands receive a filtered, disposable workspace copy. Direct edit mode can
+  publish selected outputs on request
 - the model cannot choose Docker flags, container name, image, or mounts
 - the default sandbox has `--network none`
 - the default sandbox does not mount host HOME, SSH keys, cloud credentials, or
@@ -144,13 +144,17 @@ runtime through a public tunnel.
 
 ## Quick Start
 
+Use a patched Node.js 22 (22.18 or later), 24, or 26 release. See the
+[dependency update and verification guide](docs/15-dependency-governance.md)
+for supported installs and audit commands.
+
 ### Option 1: Local Setup Studio UI (Recommended for First-Time Setup)
 
 Launch the strictly loopback-only (`127.0.0.1:8766`) Local Setup Studio to inspect a repository, pick a web-client preset (Gemini Web / AI Studio via independent third-party `MCP-SuperAssistant`, Gemini DevMode, or ChatGPT Remote MCP), choose a safety mode, export client configs, and monitor audit logs:
 
 ```bash
-npm install && npm run build
-npm install --prefix studio && npm run build:studio
+npm ci && npm run build
+npm ci --prefix studio && npm run build:studio
 npm run ui
 ```
 
@@ -161,7 +165,7 @@ For a step-by-step Chinese walkthrough from scratch, see [docs/14-快速上手�
 Install and build:
 
 ```bash
-npm install
+npm ci
 npm test
 npm run build
 ```
@@ -361,7 +365,7 @@ npm run --silent codex-worker -- \
 Default worker command:
 
 ```text
-codex exec --sandbox workspace-write --ask-for-approval never --json -
+codex exec -c 'approval_policy="never"' --sandbox workspace-write --json -
 ```
 
 Use this only when you explicitly want Codex to modify the workspace. The MCP
@@ -403,7 +407,7 @@ is needed.
 ## Development
 
 ```bash
-npm install
+npm ci
 npm run lint
 npm test
 npm run build
@@ -443,3 +447,23 @@ as it is tested against more real repositories and MCP clients.
 ## License
 
 Apache-2.0. See [LICENSE](LICENSE).
+
+## Direct workspace editing
+
+Select **工作区直改（云端模型）** in Studio, verify the writable directory and save.
+The selected project's authorized MCP clients can create, edit, move and delete
+files without a local agent. The local Bridge applies each batch using file
+versions from `read_file`. Studio shows recent changes and offers conflict-aware
+undo. Switching to a read-only profile ends remote write access.
+
+Run validation in Docker against a fresh snapshot. To save formatter or generator
+output, pass `persistPaths` and an `operationId` to `exec_container` (or
+`project_task_run` in the full tool profile). Only selected outputs from a
+successful command are eligible for writeback. Read the task result for the
+snapshot ID and writeback outcome, including when a command returns a task ID
+before completion.
+
+This profile requires Python 3 on macOS or Linux and a writable project outside
+the running RepoBridge installation. The editable workspace, runtime config and
+service state must have separate trust boundaries. For a manually maintained
+runtime config stored outside the project, use `"safetyMode": "workspace-direct-edit"`.

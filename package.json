@@ -1,6 +1,6 @@
 {
   "name": "mcp-repobridge",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "license": "Apache-2.0",
   "type": "module",
   "scripts": {
@@ -18,15 +18,18 @@
     "relay-runner": "node dist/cli/relayRunner.js"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "latest",
-    "micromatch": "^4.0.8",
-    "ws": "latest",
-    "zod": "latest"
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "micromatch": "4.0.8",
+    "ws": "8.23.1",
+    "zod": "4.6.7"
   },
   "devDependencies": {
-    "@types/node": "latest",
-    "@types/ws": "latest",
-    "typescript": "latest",
-    "vitest": "latest"
+    "@types/node": "22.20.7",
+    "@types/ws": "8.18.2",
+    "typescript": "6.0.3",
+    "vitest": "4.1.12"
+  },
+  "engines": {
+    "node": "^22.18.0 || ^24.0.0 || ^26.0.0"
   }
 }

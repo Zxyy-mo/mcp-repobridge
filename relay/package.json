@@ -14,18 +14,20 @@
     "typegen": "wrangler types"
   },
   "dependencies": {
-    "zod": "^4.4.3"
+    "zod": "4.6.7"
   },
   "devDependencies": {
-    "@cloudflare/vitest-pool-workers": "^0.22.0",
-    "@cloudflare/workers-types": "^5.20260924.1",
-    "typescript": "^6.0.3",
-    "vitest": "^4.1.10",
-    "wrangler": "^4.138.0"
+    "@cloudflare/vitest-plugin": "1.10.3",
+    "@cloudflare/workers-types": "5.20261202.1",
+    "typescript": "6.0.3",
+    "vitest": "4.1.12",
+    "wrangler": "4.171.0"
   },
   "allowScripts": {
-    "esbuild@0.28.1": true,
-    "workerd@1.20260815.1": true,
-    "workerd@1.20260921.1": true
+    "esbuild@0.28.2": true,
+    "workerd@1.20261201.1": true
+  },
+  "engines": {
+    "node": "^22.18.0 || ^24.0.0 || ^26.0.0"
   }
 }

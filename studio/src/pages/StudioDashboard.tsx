@@ -434,7 +434,7 @@ export function StudioDashboard({
   }
 
   async function executeStart(restartIfRunning: boolean) {
-    if (!selectedProject || loadedProjectId !== selectedProject.id || !formValues) return;
+    if (!selectedProject || loadedProjectId !== selectedProject.id || !formValues || status?.legacyBridge) return;
     const targetProject = selectedProject;
     const submittedForm = formValues;
     const visitGen = visitGenRef.current;
@@ -684,6 +684,7 @@ export function StudioDashboard({
   }
 
   const isRunning = Boolean(isProjectReady && status?.running);
+  const isLegacyBridge = Boolean(isProjectReady && status?.legacyBridge);
 
   return (
     <div className="studio-app-shell relative min-h-dvh bg-background text-foreground lg:grid lg:h-dvh lg:min-h-0 lg:grid-cols-[256px_minmax(0,1fr)] lg:grid-rows-[minmax(0,1fr)] lg:overflow-hidden">
@@ -806,7 +807,7 @@ export function StudioDashboard({
                       className={isRunning ? "ring-[3px] ring-status-success/20" : undefined}
                     />
                     <span className={isRunning ? "text-foreground" : "text-muted-foreground"}>
-                      {isRunning ? "运行中" : "已停止"}
+                      {isLegacyBridge ? (isRunning ? "旧版服务运行中" : "旧版 Relay 运行中") : isRunning ? "运行中" : "已停止"}
                     </span>
                     <span className="font-mono tabular-nums text-muted-foreground">
                       :{isRunning ? (status?.configSummary?.port ?? selectedProject.port) : selectedProject.port}
@@ -843,20 +844,22 @@ export function StudioDashboard({
                     <RefreshCw className={cn("size-3.5", inspecting && "animate-spin")} aria-hidden="true" />
                   </Button>
 
-                  {isRunning ? (
+                  {isRunning || isLegacyBridge ? (
                     <>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        title="轮换 Bearer Token 并重启"
-                        disabled={busyAction !== null}
-                        onClick={() => void handleRotate()}
-                      >
-                        <KeyRound className="size-3.5" aria-hidden="true" />
-                        <span className="sr-only sm:not-sr-only">
-                          {busyAction === "rotate" ? "轮换中..." : "轮换密钥"}
-                        </span>
-                      </Button>
+                      {!isLegacyBridge && (
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          title="轮换 Bearer Token 并重启"
+                          disabled={busyAction !== null}
+                          onClick={() => void handleRotate()}
+                        >
+                          <KeyRound className="size-3.5" aria-hidden="true" />
+                          <span className="sr-only sm:not-sr-only">
+                            {busyAction === "rotate" ? "轮换中..." : "轮换密钥"}
+                          </span>
+                        </Button>
+                      )}
                       <Button
                         variant="outline"
                         size="sm"
@@ -926,6 +929,13 @@ export function StudioDashboard({
               </div>
             </header>
 
+            {isLegacyBridge && (
+              <Alert variant="warning" role="status" className="shrink-0 rounded-none border-x-0 border-t-0 px-5 py-2">
+                检测到升级前启动的服务。请先点击「停止服务」，再用当前配置启动。
+                {formValues.tunnel === "worker-relay" && "保留原 Connector ID，并提供 Relay 管理员 Token，即可验证并复用原配对。"}
+              </Alert>
+            )}
+
             {banner && (
               <Alert
                 variant={banner.variant}
@@ -962,7 +972,7 @@ export function StudioDashboard({
                         : "scroll-area lg:min-h-0 lg:flex-1 lg:overflow-y-auto [scrollbar-gutter:stable]"
                   }
                 >
-                  {selected && tab.id === "connect" && (
+                  {selected && tab.id === "connect" && !isLegacyBridge && (
                     <div className="px-5 py-6 lg:px-8 lg:py-8">
                       <ConnectTab
                         project={selectedProject}

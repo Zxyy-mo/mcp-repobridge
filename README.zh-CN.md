@@ -122,13 +122,15 @@ Docker 不是完美安全边界。这个项目做的是风险收敛，不是魔�
 
 ## 快速开始
 
+请使用已更新到安全补丁版本的 Node.js 22（22.18 或更新的 22.x）、24 或 26。安装和审计命令见[依赖维护指南](docs/15-dependency-governance.md)。
+
 ### 方式一：可视化本地配置中心（新手最推荐，3 分钟跑起来）
 
 支持图形化选择项目目录、网页客户端模式（Gemini 网页经第三方扩展 `MCP-SuperAssistant` / Gemini 官方 `DevMode` / ChatGPT 远端 MCP）、安全模式与网络方式，并一键导出客户端配置与查看实时审计日志（仅监听 `127.0.0.1:8766`，永不暴露公网）：
 
 ```bash
-npm install && npm run build
-npm install --prefix studio && npm run build:studio
+npm ci && npm run build
+npm ci --prefix studio && npm run build:studio
 npm run ui
 ```
 
@@ -139,7 +141,7 @@ npm run ui
 安装依赖并构建：
 
 ```bash
-npm install
+npm ci
 npm test
 npm run build
 ```
@@ -328,7 +330,7 @@ npm run --silent codex-worker -- \
 默认 worker 命令：
 
 ```text
-codex exec --sandbox workspace-write --ask-for-approval never --json -
+codex exec -c 'approval_policy="never"' --sandbox workspace-write --json -
 ```
 
 只有当你明确希望服务器上的 Codex 修改 workspace 时，才建议启用这个功能。MCP 请求本身只负责创建或查询任务记录。worker 子进程不会继承完整宿主环境，只会透传配置允许的安全变量，并剔除 secret-like 变量名。
@@ -364,7 +366,7 @@ examples/extensions.example.json
 ## 开发
 
 ```bash
-npm install
+npm ci
 npm run lint
 npm test
 npm run build
@@ -399,3 +401,11 @@ MCP RepoBridge 目前是早期 `0.1.x` 项目。核心 runtime、HTTP transport�
 ## License
 
 Apache-2.0。见 [LICENSE](LICENSE)。
+
+## 工作区直改（云端模型）
+
+在 Studio 的「权限与安全边界」选择「工作区直改（云端模型）」，核对可写目录后保存并重启。已授权的 MCP 客户端可通过 `workspace_edit` 创建、修改、移动和删除项目文件。编辑使用读取时的文件版本，冲突时返回需要重读的路径。Studio 的变更记录支持查看和按批撤销。
+
+Docker 验证使用本次命令启动时的新副本。格式化或生成器成功退出后，可以用 `persistPaths` 指定需要保存到本机的产物，写回请求需带 `operationId`。异步任务在最终状态显示快照和写回结果。
+
+支持可用 Python 3 的 macOS 与 Linux。手写配置时在工作区之外保存配置，并设置 `"safetyMode": "workspace-direct-edit"`。如需编辑 RepoBridge 自身源码，使用另一处安装来服务该源码目录。切回只读即可收回远程写权限。

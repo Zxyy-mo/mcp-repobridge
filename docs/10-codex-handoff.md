@@ -25,7 +25,7 @@ ChatGPT
 - A local user-controlled worker process claims queued tasks and runs Codex.
 - Task queues, logs, and worker heartbeats live in private project service
   state outside the workspace and the default worker’s writable directories.
-- The default worker runs `codex exec --sandbox workspace-write --ask-for-approval never --json -`.
+- The default worker runs `codex exec -c 'approval_policy="never"' --sandbox workspace-write --json -`.
 - The worker child process receives only configured allowlisted environment keys/prefixes.
 - Secret-like environment variable names are stripped even when they match the allowlist.
 - Optional idempotency keys make client retries return the original task; reuse
@@ -64,6 +64,11 @@ By default, the queue lives under
 `codexHandoff.queuePath` can specify a dedicated absolute queue path. Use
 the same settings for the bridge and worker, with a queue outside the workspace,
 temporary directories, and any additional worker writable roots.
+
+During an upgrade, let running tasks finish and restart every bridge and worker
+that shares the queue on the same version. Saved configurations using `codex`
+with the exact former default argument list adopt the current default when loaded.
+Other commands and argument lists keep their configured values.
 
 The former `.secure-mcp/codex-tasks` default resolves to the private queue.
 Submit any pending tasks from the previous workspace queue again.

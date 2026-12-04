@@ -142,6 +142,28 @@ describe("ConnectorRegistry: login lockout", () => {
   });
 });
 
+describe("ConnectorRegistry: OAuth consent password budget", () => {
+  it("enforces the shared budget atomically and does not extend it on rejected attempts", async () => {
+    const registry = freshRegistry();
+    const results = await Promise.all(Array.from({ length: 12 }, () => registry.recordConsentPasswordAttempt(false)));
+    expect(results.filter((retryAfter) => retryAfter === 0)).toHaveLength(9);
+
+    const expiresAt = await runInDurableObject(registry, (_instance, state) => {
+      return state.storage.sql.exec<{ expires_at: number }>("SELECT expires_at FROM oauth_consent_password_state WHERE id = 1").one().expires_at;
+    });
+    expect(await registry.recordConsentPasswordAttempt(true)).toBeGreaterThan(0);
+    expect(await registry.recordConsentPasswordAttempt(false)).toBeGreaterThan(0);
+    expect(await registry.checkLoginLock()).toEqual({ locked: false, retryAfterMs: 0 });
+    await runInDurableObject(registry, (_instance, state) => {
+      const stored = state.storage.sql.exec("SELECT failure_count, expires_at FROM oauth_consent_password_state WHERE id = 1").one();
+      expect(stored).toEqual({ failure_count: 10, expires_at: expiresAt });
+      state.storage.sql.exec("UPDATE oauth_consent_password_state SET expires_at = 1 WHERE id = 1");
+    });
+    expect(await registry.recordConsentPasswordAttempt(true)).toBe(0);
+    expect(await registry.recordConsentPasswordAttempt(false)).toBe(0);
+  });
+});
+
 describe("ConnectorRegistry: rate limits", () => {
   it("serializes concurrent requests, isolates buckets, and expires stale counters", async () => {
     const registry = freshRegistry();

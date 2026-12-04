@@ -1,3 +1,6 @@
+import { ensurePrivateHandoffDirectory } from "../codexHandoff/privateState.js";
+import { projectServiceStatePath } from "../utils/serviceState.js";
+import type { EditReceipt } from "../workspaceEdit/service.js";
 import fs from "node:fs/promises";
 import { constants } from "node:fs";
 import path from "node:path";
@@ -18,6 +21,10 @@ export type SandboxTask = {
   updatedAt: string;
   timeoutMs: number;
   dockerContainerId?: string;
+  snapshotPath?: string;
+  snapshotId?: string;
+  publishFingerprint?: string;
+  writeback?: { status: "saved"; receipt: EditReceipt } | { status: "failed" | "discarded"; message: string };
   dockerEndpointKey?: string;
   projectTask?: {
     name: string;
@@ -45,7 +52,7 @@ export type SandboxTaskPaths = {
   logsDir: string;
 };
 
-const TASK_ID_PATTERN = /^sandbox_[0-9]{8}T[0-9]{6}Z_[a-f0-9]{8}$/;
+const TASK_ID_PATTERN = /^(?:sandbox_[0-9]{8}T[0-9]{6}Z_[a-f0-9]{8}|sandbox_edit_[a-f0-9]{64})$/;
 
 export async function createSandboxTask(
   config: RuntimeConfig,
@@ -54,12 +61,19 @@ export async function createSandboxTask(
     workdir: string;
     timeoutMs: number;
     projectTask?: SandboxTask["projectTask"];
+    id?: string;
+    snapshotPath?: string;
+    snapshotId?: string;
+    publishFingerprint?: string;
   }
 ): Promise<SandboxTask> {
   const now = new Date().toISOString();
   const task: SandboxTask = {
     schemaVersion: 1,
-    id: makeTaskId(),
+    id: input.id ?? makeTaskId(),
+    snapshotPath: input.snapshotPath,
+    snapshotId: input.snapshotId,
+    publishFingerprint: input.publishFingerprint,
     status: "running",
     command: input.command,
     workdir: input.workdir,
@@ -118,15 +132,18 @@ export async function readSandboxTaskLogs(
 
 export async function ensureSandboxTaskPaths(config: RuntimeConfig): Promise<SandboxTaskPaths> {
   const workspaceRoot = await fs.realpath(config.workspace.root);
-  const root = path.resolve(workspaceRoot, config.sandbox.taskPath);
-  assertInside(workspaceRoot, root);
-  await assertExistingAncestorInside(workspaceRoot, root);
+  const direct = config.safetyMode === "workspace-direct-edit";
+  const root = direct ? projectServiceStatePath(workspaceRoot, "direct-edit-sandbox") : path.resolve(workspaceRoot, config.sandbox.taskPath);
+  if (direct) await ensurePrivateHandoffDirectory(workspaceRoot, root);
+  else assertInside(workspaceRoot, root);
+  if (!direct) await assertExistingAncestorInside(workspaceRoot, root);
   const tasksDir = path.join(root, "tasks");
   const logsDir = path.join(root, "logs");
   await fs.mkdir(tasksDir, { recursive: true, mode: 0o700 });
   await fs.mkdir(logsDir, { recursive: true, mode: 0o700 });
   for (const candidate of [root, tasksDir, logsDir]) {
-    assertInside(workspaceRoot, await fs.realpath(candidate));
+    if (direct) await ensurePrivateHandoffDirectory(workspaceRoot, candidate);
+    else assertInside(workspaceRoot, await fs.realpath(candidate));
     await fs.chmod(candidate, 0o700);
   }
   return { root, tasksDir, logsDir };

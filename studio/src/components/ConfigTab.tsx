@@ -19,6 +19,7 @@ import type {
   TunnelMode
 } from "@/lib/api";
 import { CLIENT_PRESETS, SAFETY_MODES, TUNNEL_MODES, normalizeUrlOrigin } from "@/lib/presets";
+import { WorkspaceEditHistory } from "./WorkspaceEditHistory";
 import { cn } from "@/lib/utils";
 import { Alert, Badge, Button, Input, Label, Select, StatusDot, type BadgeVariant } from "./ui";
 
@@ -180,7 +181,16 @@ export function ConfigTab({
               description={mode.description}
             />
           ))}
+          {values.safetyMode === "workspace-direct-edit" && (
+            <div className="space-y-1 text-xs text-muted-foreground">
+              <p className="break-all">可写目录 <code>{project.projectRoot}</code></p>
+              {inspection?.directEditAvailable === false && (
+                <p>当前目录无法启用直改。请使用 macOS 或 Linux、可用的 Python 3，且项目目录需独立于运行中的 RepoBridge 安装。</p>
+              )}
+            </div>
+          )}
         </fieldset>
+        {inspection?.directEditAvailable !== false && <WorkspaceEditHistory key={project.id} projectId={project.id} />}
       </ConfigSection>
 
       {/* 4. Network & Advanced */}
@@ -441,7 +451,7 @@ export function ConfigTab({
               {saveStatusText}
             </span>
           </div>
-          <Button type="submit" size="sm" disabled={busyAction !== null} className="shrink-0">
+          <Button type="submit" size="sm" disabled={busyAction !== null || status?.legacyBridge} className="shrink-0">
             <Play className="size-3.5" aria-hidden="true" />
             {busyAction === "start"
               ? "正在应用..."

@@ -4,7 +4,7 @@ import type { RuntimeConfig } from "../config/config.js";
 import { auditToolCall } from "../audit/auditLog.js";
 import { listCodexTasks } from "../codexHandoff/taskStore.js";
 import { listWorkerHeartbeats } from "../codexHandoff/workerHeartbeat.js";
-import { isSecretLikeRelativePath } from "../policy/pathPolicy.js";
+import { isDirectEditProtected, isSecretLikeRelativePath } from "../policy/pathPolicy.js";
 import { inspectSandboxState } from "../sandbox/dockerClient.js";
 import { discoverProjectTasks } from "../project/projectTasks.js";
 import { listConfiguredMcpServers } from "../extensions/mcpProxy.js";
@@ -28,7 +28,7 @@ export async function workspaceBootstrapTool(config: RuntimeConfig) {
     const [sandbox, project, git, handoff, extensions] = await Promise.all([
       inspectSandboxState(config),
       inspectProject(config),
-      inspectGitHead(config.workspace.root),
+      config.safetyMode === "workspace-direct-edit" ? undefined : inspectGitHead(config.workspace.root),
       inspectHandoff(config),
       inspectExtensions(config)
     ]);
@@ -38,7 +38,7 @@ export async function workspaceBootstrapTool(config: RuntimeConfig) {
       ready: sandboxReady || !config.policy.allowExec,
       capabilities: {
         hostRead: true,
-        hostWrite: false,
+        hostWrite: config.safetyMode === "workspace-direct-edit",
         hostShell: false,
         sandboxExec: config.policy.allowExec,
         sandboxNetwork: config.sandbox.network,
@@ -89,6 +89,7 @@ async function inspectExtensions(config: RuntimeConfig) {
 
 async function inspectProject(config: RuntimeConfig) {
   const entries = (await fs.readdir(config.workspace.root, { withFileTypes: true }))
+    .filter((entry) => config.safetyMode !== "workspace-direct-edit" || (!entry.isSymbolicLink() && !isDirectEditProtected(entry.name)))
     .filter((entry) => !config.policy.denySecretsRead || !isSecretLikeRelativePath(entry.name, entry.isDirectory() ? "directory" : "file"))
     .sort((left, right) => left.name.localeCompare(right.name));
   const names = new Set(entries.map((entry) => entry.name));

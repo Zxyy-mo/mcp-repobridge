@@ -191,6 +191,17 @@ function deriveResultError(tool: string, data: unknown): ToolErrorBody | undefin
   const code = typeof data.code === "number" || data.code === null ? data.code : undefined;
   const stderr = typeof data.stderr === "string" ? data.stderr : "";
   const timedOut = data.timedOut === true;
+  if ((tool === "exec_container" || tool === "project_task_run" || tool === "sandbox_task_status")) {
+    const result = tool === "sandbox_task_status" && isRecord(data.task) ? data.task : data;
+    if (isRecord(result.writeback) && result.writeback.status === "failed") {
+      return {
+        code: "EDIT_WRITEBACK_FAILED",
+        category: "execution",
+        message: String(result.writeback.message ?? "Unable to save command output"),
+        retryable: false
+      };
+    }
+  }
   if (tool === "mcp_call" && isRecord(data.upstream) && data.upstream.isError === true) {
     return {
       code: "MCP_CALL_FAILED",
@@ -417,6 +428,10 @@ function summarizeEnvelope(envelope: ToolEnvelope): string {
     return `${envelope.meta.tool} failed [${envelope.error?.code ?? "UNKNOWN"}]: ${envelope.error?.message ?? "Unknown error"}`;
   }
   const data = isRecord(envelope.data) ? envelope.data : undefined;
+  if (envelope.meta.tool === "workspace_edit" && data && Array.isArray(data.changes)) {
+    const paths = data.changes.map((change) => isRecord(change) ? String(change.path) : "").join(", ");
+    return `Saved ${data.changes.length} workspace files (${String(data.changeId)}). ${paths}`;
+  }
   if (envelope.meta.tool === "read_file" && data) {
     return `Read ${String(data.path ?? "file")} (${String(data.bytesRead ?? 0)} bytes${data.truncated ? ", truncated" : ""}).`;
   }
@@ -431,6 +446,14 @@ function summarizeEnvelope(envelope: ToolEnvelope): string {
   }
   if (envelope.meta.tool === "find_files" && data && Array.isArray(data.results)) {
     return `Found ${data.results.length} workspace paths${data.truncated ? " (truncated)" : ""}.`;
+  }
+  if (data && ["exec_container", "project_task_run", "sandbox_task_status"].includes(envelope.meta.tool)) {
+    const result = isRecord(data.task) ? data.task : data;
+    if (typeof result.snapshotId === "string") {
+      const state = data.accepted ? "running" : String(result.status);
+      const writeback = isRecord(result.writeback) ? ` Output ${String(result.writeback.status)}.` : "";
+      return `Sandbox task ${String(result.taskId ?? result.id)} is ${state}. Snapshot ${result.snapshotId}.${writeback}`;
+    }
   }
   if (envelope.meta.tool === "exec_container" && data) {
     if (data.accepted === true) return `Sandbox command is running as task ${String(data.taskId ?? "unknown")}.`;

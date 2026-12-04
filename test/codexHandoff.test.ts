@@ -11,9 +11,11 @@ import {
   codexTaskStatusTool,
   codexTaskTailTool
 } from "../src/tools/codexTasks.js";
-import { ensureQueuePaths, readCodexTask } from "../src/codexHandoff/taskStore.js";
+import { claimNextCodexTask, ensureQueuePaths, finishCodexTask, readCodexTask } from "../src/codexHandoff/taskStore.js";
 import { processNextCodexTask } from "../src/codexHandoff/worker.js";
 import { listWorkerHeartbeats } from "../src/codexHandoff/workerHeartbeat.js";
+import { ConfigSchema, loadConfig } from "../src/config/config.js";
+import { buildRuntimeConfig } from "../src/control/bridgeController.js";
 import { captureGitWorkspaceState } from "../src/utils/workspaceRevision.js";
 import { testConfig } from "./helpers.js";
 
@@ -28,6 +30,28 @@ describe("Codex handoff", () => {
       title: "Implement feature",
       prompt: "Change the code."
     })).rejects.toThrow(/disabled/);
+  });
+
+  it("uses exec-local approval policy and migrates only the former defaults", async () => {
+    const root = await makeWorkspace();
+    const { codexHandoff: _handoff, ...config } = testConfig(root);
+    const legacy = ["exec", "--sandbox", "workspace-write", "--ask-for-approval", "never", "--json", "-"];
+    const current = ["exec", "-c", 'approval_policy="never"', "--sandbox", "workspace-write", "--json", "-"];
+    expect(ConfigSchema.parse(config).codexHandoff.codexArgs).toEqual(current);
+    expect(ConfigSchema.parse({ ...config, codexHandoff: { enabled: true } }).codexHandoff.codexArgs).toEqual(current);
+    expect(buildRuntimeConfig(root, 8765, "SECURE_MCP_TOKEN", {}).codexHandoff.codexArgs).toEqual(current);
+
+    const savedPath = path.join(root, "runtime.json");
+    await fs.writeFile(savedPath, JSON.stringify({
+      ...config, codexHandoff: { enabled: true, codexCommand: "codex", codexArgs: legacy }
+    }));
+    expect((await loadConfig(savedPath)).codexHandoff.codexArgs).toEqual(current);
+
+    const custom = [...legacy, "--ephemeral"];
+    expect(buildRuntimeConfig(root, 8765, "SECURE_MCP_TOKEN", { codexArgs: custom }).codexHandoff.codexArgs).toEqual(custom);
+    expect(ConfigSchema.parse({
+      ...config, codexHandoff: { codexCommand: "custom-worker", codexArgs: legacy }
+    }).codexHandoff.codexArgs).toEqual(legacy);
   });
 
   it("creates, lists, reads, tails, and cancels queued tasks", async () => {
@@ -356,6 +380,36 @@ describe("Codex handoff", () => {
     expect(cancellation.task.cancellation?.reason).toBe("user requested");
     expect(processed.status).toBe("canceled");
     expect(task).toMatchObject({ status: "canceled", result: { canceled: true } });
+  });
+
+  it("gives one claimant ownership and preserves a cancellation committed before completion", async () => {
+    const root = await makeWorkspace();
+    const config = testConfig(root, { audit: { enabled: false }, codexHandoff: { enabled: true } });
+    const { task } = await codexTaskCreateTool(config, { title: "Contended task", prompt: "Run once." });
+    const claims = await Promise.all([
+      claimNextCodexTask(config, { workerId: "worker-one" }),
+      claimNextCodexTask(config, { workerId: "worker-two" })
+    ]);
+    const claim = claims[0] ?? claims[1];
+    if (!claim) throw new Error("Neither worker claimed the queued task");
+    expect(claims.filter(Boolean)).toHaveLength(1);
+    expect(claim).toMatchObject({ id: task.id, attempts: 1 });
+
+    const result = {
+      finishedAt: new Date().toISOString(), exitCode: 0, signal: null,
+      timedOut: false, truncated: false, canceled: false,
+      stdoutTail: "", stderrTail: "", logPath: "", changedFiles: [], preexistingChanges: []
+    };
+    await expect(finishCodexTask(config, { ...claim, claimId: "different-claim" }, result))
+      .rejects.toThrow("no longer held");
+    await codexTaskCancelTool(config, { taskId: task.id, reason: "committed before completion" });
+    await expect(finishCodexTask(config, claim, result)).resolves.toMatchObject({
+      status: "canceled", result: { exitCode: 0, canceled: false },
+      cancellation: { reason: "committed before completion" }
+    });
+    await expect(codexTaskCancelTool(config, { taskId: task.id, reason: "too late" })).resolves.toMatchObject({
+      task: { status: "canceled", cancellation: { reason: "committed before completion" } }
+    });
   });
 
   it("does not pass host secret-like environment variables to the worker child", async () => {

@@ -75,6 +75,39 @@ describe("streamable HTTP MCP server", () => {
     expect(response.status).toBe(403);
   });
 
+  it("returns a JSON-RPC parse error for malformed JSON", async () => {
+    running = await startServer();
+
+    const response = await fetch(running.url, {
+      method: "POST",
+      headers: { ...jsonHeaders(), authorization: "Bearer test-token" },
+      body: "{"
+    });
+
+    expect(response.status).toBe(400);
+    await expect(response.json()).resolves.toMatchObject({
+      jsonrpc: "2.0",
+      id: null,
+      error: { code: -32700 }
+    });
+  });
+
+  it("returns an HTTP response when the JSON body exceeds the size limit", async () => {
+    running = await startServer();
+
+    const response = await fetch(running.url, {
+      method: "POST",
+      headers: { ...jsonHeaders(), authorization: "Bearer test-token" },
+      body: JSON.stringify({ data: "a".repeat(1024 * 1024) })
+    });
+
+    expect(response.status).toBe(413);
+    await expect(response.json()).resolves.toMatchObject({
+      jsonrpc: "2.0",
+      error: { message: "Request body exceeds size limit." }
+    });
+  });
+
   it("rejects new sessions after reaching the configured session cap", async () => {
     running = await startServer({ server: { maxSessions: 1 } });
 

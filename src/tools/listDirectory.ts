@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import type { RuntimeConfig } from "../config/config.js";
 import { auditToolCall } from "../audit/auditLog.js";
-import { assertNotSecretLike, resolveWorkspacePath } from "../policy/pathPolicy.js";
+import { assertNotSecretLike, directEditReadBoundary, isDirectEditProtected, resolveWorkspacePath } from "../policy/pathPolicy.js";
 import { decodeCursor, encodeCursor } from "../utils/cursor.js";
 
 export async function listDirectoryTool(config: RuntimeConfig, input: { path: string; limit?: number; cursor?: string }) {
@@ -13,6 +13,8 @@ export async function listDirectoryTool(config: RuntimeConfig, input: { path: st
   }, async () => {
     const target = await resolveWorkspacePath(config.workspace.root, input.path, {
       denySecretsRead: config.policy.denySecretsRead,
+      directEdit: config.safetyMode === "workspace-direct-edit",
+      followSymlinks: config.safetyMode === "workspace-direct-edit" ? false : undefined,
       entryType: "directory"
     });
     const stat = await fs.stat(target);
@@ -29,8 +31,10 @@ export async function listDirectoryTool(config: RuntimeConfig, input: { path: st
     const entries = (await fs.readdir(target, { withFileTypes: true }))
       .sort((left, right) => left.name.localeCompare(right.name));
     const visibleEntries = [];
+    const boundary = config.safetyMode === "workspace-direct-edit" ? await directEditReadBoundary(config.workspace.root) : undefined;
     for (const entry of entries) {
       if (position && entry.name.localeCompare(position.after) <= 0) continue;
+      if (config.safetyMode === "workspace-direct-edit" && (isDirectEditProtected(entry.name) || entry.isSymbolicLink())) continue;
       const entryPath = path.join(target, entry.name);
       if (config.policy.denySecretsRead) {
         try {
@@ -43,6 +47,7 @@ export async function listDirectoryTool(config: RuntimeConfig, input: { path: st
           continue;
         }
       }
+      if (boundary && !(await boundary(entryPath).catch(() => false))) continue;
       visibleEntries.push(entry);
       if (visibleEntries.length > limit) break;
     }

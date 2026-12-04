@@ -121,12 +121,13 @@ still gets rejected by the unchanged local `validateBearerToken` check.
 
 The Worker lives in `relay/` as an independent npm package (its own
 `package.json`/lockfile/`node_modules`, not an npm workspace of the root
-project). This keeps `npm install` at the repo root free of Wrangler and
+project). This keeps `npm ci` at the repo root free of Wrangler and
 `workerd` for people who only want the core runtime.
 
 ```bash
 cd relay
-npm install
+npm ci
+npm ci --prefix console
 npx wrangler login
 npx wrangler secret put RELAY_ADMIN_TOKEN   # paste a long random value
 npx wrangler secret put RELAY_ADMIN_PASSWORD   # paste a different long random value
@@ -140,7 +141,7 @@ a custom domain is optional, not required to solve the "URL keeps changing"
 problem.
 
 Run the relay's own test suite (executes against a real local `workerd`
-instance via `@cloudflare/vitest-pool-workers`, not a mock):
+instance via `@cloudflare/vitest-plugin`, not a mock):
 
 ```bash
 npm test    # inside relay/
@@ -409,6 +410,13 @@ compromising one does not compromise the others.
 Five wrong passwords lock the global console login for five minutes. The
 failure count resets when the lock expires or when login succeeds.
 
+OAuth consent keeps a per-client lock and also counts incorrect approval
+passwords across the entire relay. Ten failures within five minutes pause
+approval until that window ends. Further attempts leave the expiry unchanged.
+A successful console sign-in clears the shared approval budget. Denying an
+OAuth request and signing in to the console remain available during the OAuth
+approval lockout.
+
 The registry also enforces per-minute request limits. Limited endpoints respond
 with `429` and a `Retry-After` header. The counters survive Worker restarts.
 
@@ -455,7 +463,7 @@ things that are both inherently global rather than per-connector:
 
 - A small index table (connector id, label, createdAt, rotatedAt) used only
   to answer `GET /admin/connectors`.
-- The console's login sessions and lockout counter.
+- The console's login sessions, login lockout, and shared OAuth approval budget.
 
 This index is a **best-effort cache, not a source of truth**: the pairing
 secret hash that actually authorizes a runner attach lives only in each
@@ -478,3 +486,17 @@ feature (`[assets]` in `wrangler.toml`, bound as `env.ASSETS`). `npm run
 deploy` and `npm run dev` in `relay/` both build the console first
 automatically; see `relay/README.md` for the by-hand commands and local
 frontend development with hot reload against a running `wrangler dev`.
+
+### Direct editing and deferred OAuth authorization
+
+For a project in `workspace-direct-edit`, the local runtime requests
+`HEAD /mcp/<connectorId>` with the initiating access token just before
+publishing selected command outputs. The OAuth Connector checks the token,
+active grant and scope in its own storage, then replies with a 204 and
+`X-RepoBridge-Grant-Active: 1`. This check has no dependence on the runner
+being attached and uses no administrator credential. If the check fails,
+the local task reports that the outputs could not be saved.
+
+Use a Worker version with this grant check when enabling Docker output
+writeback for OAuth clients. File edits and read-only Docker validation use
+their existing MCP request authentication.

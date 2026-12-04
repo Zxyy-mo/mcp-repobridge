@@ -91,6 +91,31 @@ describe("document Skill gateway", () => {
     await expect(listDocumentSkills(extensionConfig(root, { skillDirs: ["skills"] })))
       .rejects.toMatchObject<Partial<StructuredToolError>>({ toolCode: "SKILL_ROOT_ESCAPE" });
   });
+
+  it.each(["config", "..skills"])("loads a workspace Skill from the %s directory", async (name) => {
+    const root = await temporaryRoot();
+    const skillDirectory = path.join(root, name, "review");
+    await fs.mkdir(skillDirectory, { recursive: true });
+    await fs.writeFile(path.join(skillDirectory, "SKILL.md"), "Review the diff.");
+
+    await expect(listDocumentSkills(extensionConfig(root, { skillDirs: [name] })))
+      .resolves.toMatchObject([{ name: "review", scope: "workspace" }]);
+  });
+
+  it("lists regular Skill files up to the configured byte limit", async () => {
+    const root = await temporaryRoot();
+    const skills = path.join(root, "skills");
+    const maxSkillBytes = 16;
+    const entries = [{ name: "within-limit", bytes: maxSkillBytes }, { name: "too-large", bytes: maxSkillBytes + 1 }];
+    for (const { name, bytes } of entries) {
+      const directory = path.join(skills, name);
+      await fs.mkdir(directory, { recursive: true });
+      await fs.writeFile(path.join(directory, "SKILL.md"), Buffer.alloc(bytes, "a"));
+    }
+
+    await expect(listDocumentSkills(extensionConfig(root, { skillDirs: ["skills"], maxSkillBytes })))
+      .resolves.toMatchObject([{ name: "within-limit", bytes: maxSkillBytes }]);
+  });
 });
 
 describe("trusted host MCP gateway", () => {

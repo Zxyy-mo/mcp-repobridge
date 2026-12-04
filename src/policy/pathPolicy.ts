@@ -4,8 +4,15 @@ import { PolicyError } from "./errors.js";
 
 export const SECRET_PATH_POLICY_VERSION = 2;
 
-const SECRET_FILE_NAMES = new Set(["id_rsa", "id_ed25519", ".npmrc", "credentials", "config"]);
-const SECRET_DIRECTORY_NAMES = new Set([".secure-mcp", ".ssh", ".aws", ".gcloud", ".azure", ".config"]);
+export const SECRET_FILE_NAMES = new Set(["id_rsa", "id_ed25519", ".npmrc", "credentials", "config"]);
+export const SECRET_DIRECTORY_NAMES = new Set([".secure-mcp", ".ssh", ".aws", ".gcloud", ".azure", ".config"]);
+export function isDirectEditProtected(relative: string): boolean {
+  return relative.split(/[\\/]/).some((part) => {
+    const name = part.toLowerCase();
+    return name === ".git" || name.startsWith(".repobridge-edit-");
+  });
+}
+
 const ENV_NAME = /^\.env(?:\.|$)/i;
 
 type EntryType = "file" | "directory";
@@ -13,7 +20,7 @@ type EntryType = "file" | "directory";
 export async function resolveWorkspacePath(
   workspaceRoot: string,
   requestedPath: string,
-  options: { denySecretsRead?: boolean; followSymlinks?: boolean; entryType?: EntryType } = {}
+  options: { directEdit?: boolean; denySecretsRead?: boolean; followSymlinks?: boolean; entryType?: EntryType } = {}
 ): Promise<string> {
   const rootReal = await fs.realpath(workspaceRoot);
   const candidate = path.isAbsolute(requestedPath)
@@ -24,9 +31,12 @@ export async function resolveWorkspacePath(
     throw new PolicyError(`Path escapes workspace: ${requestedPath}`);
   }
 
+  if (options.directEdit && isDirectEditProtected(path.relative(rootReal, candidate))) {
+    throw new PolicyError("Protected workspace path");
+  }
   // Check ancestor names before resolving aliases, then check the final name as
   // well as the resolved target using its known type.
-  if (options.denySecretsRead) assertNotSecretLike(rootReal, candidate, options.entryType ?? "directory");
+  if (options.denySecretsRead || options.directEdit) assertNotSecretLike(rootReal, candidate, options.entryType ?? "directory");
 
   try {
     if (options.followSymlinks === false) {
@@ -42,20 +52,38 @@ export async function resolveWorkspacePath(
     if (!isSubpath(rootReal, realCandidate) || (options.followSymlinks === false && realCandidate !== candidate)) {
       throw new PolicyError(`Symlink escapes workspace: ${requestedPath}`);
     }
-    if (options.denySecretsRead) {
+    if (options.denySecretsRead || options.directEdit) {
       const type = options.entryType ?? ((await fs.lstat(realCandidate)).isDirectory() ? "directory" : "file");
       assertNotSecretLike(rootReal, candidate, type);
       assertNotSecretLike(rootReal, realCandidate, type);
+    }
+    if (options.directEdit && !(await directEditReadBoundary(rootReal))(realCandidate)) {
+      throw new PolicyError("Unsafe workspace read path");
     }
     return realCandidate;
   } catch (error: unknown) {
     const err = error as NodeJS.ErrnoException;
     if (err.code === "ENOENT") {
-      if (options.denySecretsRead) assertNotSecretLike(rootReal, candidate, options.entryType);
+      if (options.denySecretsRead || options.directEdit) assertNotSecretLike(rootReal, candidate, options.entryType);
       return candidate;
     }
     throw error;
   }
+}
+
+export async function directEditReadBoundary(root: string) {
+  const device = (await fs.lstat(root)).dev;
+  // Linux bind mounts can share the parent's device number.
+  const mounts = process.platform === "linux"
+    ? (await fs.readFile("/proc/self/mountinfo", "utf8")).split("\n").map((line) =>
+      line.split(" ")[4]?.replace(/\\([0-7]{3})/g, (_, value: string) => String.fromCharCode(parseInt(value, 8))))
+      .filter((mount): mount is string => Boolean(mount && mount !== root && isSubpath(root, mount)))
+    : [];
+  return async (target: string): Promise<boolean> => {
+    if (mounts.some((mount) => isSubpath(mount, target))) return false;
+    const entry = await fs.lstat(target);
+    return entry.dev === device && (entry.isDirectory() || (entry.isFile() && entry.nlink === 1));
+  };
 }
 
 export function assertNotSecretLike(workspaceRoot: string, absolutePath: string, type: EntryType = "file"): void {
@@ -81,7 +109,7 @@ function secretPathReason(relativePath: string, type: EntryType): "path" | "file
   return undefined;
 }
 
-function isSubpath(root: string, candidate: string): boolean {
+export function isSubpath(root: string, candidate: string): boolean {
   const relative = path.relative(root, candidate);
   return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
 }

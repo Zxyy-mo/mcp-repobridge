@@ -30,6 +30,7 @@ export async function findFilesTool(
     const workspaceRoot = await fs.realpath(config.workspace.root);
     const searchRoot = await resolveWorkspacePath(workspaceRoot, input.path ?? ".", {
       denySecretsRead: config.policy.denySecretsRead,
+      directEdit: config.safetyMode === "workspace-direct-edit",
       followSymlinks: false,
       entryType: "directory"
     });

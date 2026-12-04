@@ -7,14 +7,13 @@ import {
   connectorIssuer,
   connectorResource,
   extractClientCredentials,
-  isRecord,
   isValidPkceChallenge,
   isValidPkceVerifier,
   OAuthError,
   parseFormBodyStrict,
   parseQueryParamsStrict,
   randomHexId,
-  readBoundedText,
+  readJsonObject,
   renderConsentPageHtml,
   renderOAuthErrorHtml,
   resolveCanonicalOrigin,
@@ -542,7 +541,7 @@ export class ConnectorOAuth {
       approving ? sha256Hex(form.password ?? "") : null,
       approving ? sha256Hex(code) : null
     ]);
-    const now = Date.now();
+    let now = Date.now();
     this.sweepExpiredAuthorization(now);
     const pending = this.storage.sql.exec<PendingRow>("SELECT * FROM oauth_pending_auth WHERE request_id = ?", form.request_id).toArray()[0];
     const client = pending && this.findClient(pending.client_id, context);
@@ -552,13 +551,29 @@ export class ConnectorOAuth {
     }
     const shouldIssueCode = approving && codeHash !== null;
     if (shouldIssueCode) {
-      const failure = this.checkConsentPassword(pending.client_id, now, expectedPassword, actualPassword);
-      if (failure) {
-        if (!failure.retryAfter) return this.consentPage(context, client, pending, 401, failure.message);
-        this.storage.sql.exec("DELETE FROM oauth_pending_auth WHERE request_id = ?", pending.request_id);
-        const response = oauthLimitResponse(failure.message, failure.retryAfter, true);
-        response.headers.set("Set-Cookie", csrfCookie(context, "", 0));
-        return response;
+      const clientRetry = this.consentRetryAfter(this.loadConsentLock(pending.client_id), now);
+      if (clientRetry) return this.rejectLockedConsent(context, pending.request_id, clientRetry);
+
+      const passwordMatches = expectedPassword !== null && actualPassword !== null &&
+        equalSha256Digests(actualPassword, expectedPassword);
+      const globalRetry = await this.registry.recordConsentPasswordAttempt(passwordMatches);
+      now = Date.now();
+      // The pending request or client can be consumed or invalidated while the
+      // registry checks the relay-wide budget.
+      if (pending.expires_at <= now || !this.clientIsCurrent(client, context) || !this.storage.sql.exec(
+        "SELECT 1 FROM oauth_pending_auth WHERE request_id = ?", pending.request_id
+      ).toArray().length) {
+        throw new OAuthError(403, "invalid_request", "Consent request expired or could not be verified.");
+      }
+      if (globalRetry) return this.rejectLockedConsent(context, pending.request_id, globalRetry);
+
+      const lock = this.loadConsentLock(pending.client_id);
+      const currentRetry = this.consentRetryAfter(lock, now);
+      if (currentRetry) return this.rejectLockedConsent(context, pending.request_id, currentRetry);
+      if (!passwordMatches) {
+        const retryAfter = this.recordConsentFailure(pending.client_id, lock, now);
+        if (retryAfter) return this.rejectLockedConsent(context, pending.request_id, retryAfter);
+        return this.consentPage(context, client, pending, 401, "Invalid password.");
       }
     }
     const sql = this.storage.sql;
@@ -593,23 +608,30 @@ export class ConnectorOAuth {
     }, status);
   }
 
-  private checkConsentPassword(clientId: string, now: number, expectedHash: string | null, actualHash: string | null) {
-    const sql = this.storage.sql;
-    const lock = sql.exec<ConsentLock>(
+  private loadConsentLock(clientId: string): ConsentLock | undefined {
+    return this.storage.sql.exec<ConsentLock>(
       "SELECT failure_count, locked_until FROM oauth_consent_lockout WHERE client_id = ?", clientId
     ).toArray()[0];
-    if (lock?.locked_until && lock.locked_until > now) {
-      return { message: "Too many failed attempts. Try again later.", retryAfter: Math.ceil((lock.locked_until - now) / 1000) };
-    }
-    if (expectedHash && actualHash && equalSha256Digests(actualHash, expectedHash)) return null;
+  }
+
+  private consentRetryAfter(lock: ConsentLock | undefined, now: number): number {
+    return lock?.locked_until && lock.locked_until > now ? Math.ceil((lock.locked_until - now) / 1000) : 0;
+  }
+
+  private recordConsentFailure(clientId: string, lock: ConsentLock | undefined, now: number): number {
     const failures = (lock?.locked_until ? 0 : lock?.failure_count ?? 0) + 1;
     const until = failures >= 5 ? now + LOCKOUT_MS : null;
-    sql.exec(`INSERT INTO oauth_consent_lockout (client_id, failure_count, locked_until) VALUES (?, ?, ?)
+    this.storage.sql.exec(`INSERT INTO oauth_consent_lockout (client_id, failure_count, locked_until) VALUES (?, ?, ?)
       ON CONFLICT(client_id) DO UPDATE SET failure_count = excluded.failure_count, locked_until = excluded.locked_until`,
       clientId, failures, until);
-    return until
-      ? { message: "Too many failed attempts. Try again later.", retryAfter: LOCKOUT_MS / 1000 }
-      : { message: "Invalid password." };
+    return until ? LOCKOUT_MS / 1000 : 0;
+  }
+
+  private rejectLockedConsent(context: OAuthContext, requestId: string, retryAfter: number): Response {
+    this.storage.sql.exec("DELETE FROM oauth_pending_auth WHERE request_id = ?", requestId);
+    const response = oauthLimitResponse("Too many failed attempts. Try again later.", retryAfter, true);
+    response.headers.set("Set-Cookie", csrfCookie(context, "", 0));
+    return response;
   }
 
   private async token(request: Request, context: OAuthContext): Promise<Response> {
@@ -773,18 +795,6 @@ function readClientName(value: unknown): string | null {
   if (value === undefined) return null;
   if (typeof value !== "string" || value.length > 120) throw new OAuthError(400, "invalid_client_metadata", "Invalid client name.");
   return value;
-}
-
-async function readJsonObject(request: Request, allowEmpty = false): Promise<Record<string, unknown>> {
-  const raw = await readBoundedText(request);
-  if (allowEmpty && !raw) return {};
-  try {
-    const value: unknown = JSON.parse(raw);
-    if (isRecord(value)) return value;
-  } catch {
-    // Invalid JSON and non-object values share the same response.
-  }
-  throw new OAuthError(400, "invalid_request", "Expected a JSON object.");
 }
 
 function csrfCookie(context: OAuthContext, value: string, maxAge: number): string {

@@ -58,21 +58,29 @@ export type CreatedStaticOAuthClient = {
 };
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const headers = new Headers(init?.headers);
+  if (!headers.has("Content-Type")) headers.set("Content-Type", "application/json");
+  headers.set("X-Relay-Console", "1");
   const response = await fetch(path, {
+    ...init,
     credentials: "same-origin",
-    headers: {
-      "Content-Type": "application/json",
-      "X-Relay-Console": "1",
-      ...(init?.headers ?? {})
-    },
-    ...init
+    headers
   });
   if (response.status === 204) return undefined as T;
 
   const text = await response.text();
-  const body = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+  let body: unknown = {};
+  if (text) {
+    try {
+      body = JSON.parse(text);
+    } catch {
+      if (response.ok) throw new ApiError(response.status, "Relay returned an invalid JSON response.");
+    }
+  }
   if (!response.ok) {
-    const message = typeof body.error === "string" ? body.error : `Request failed with status ${response.status}`;
+    const message = body !== null && typeof body === "object" && "error" in body && typeof body.error === "string"
+      ? body.error
+      : `Request failed with status ${response.status}`;
     throw new ApiError(response.status, message);
   }
   return body as T;

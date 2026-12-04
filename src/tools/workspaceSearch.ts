@@ -4,7 +4,7 @@ import { createRequire } from "node:module";
 import { Script } from "node:vm";
 import type { RuntimeConfig } from "../config/config.js";
 import { PolicyError, StructuredToolError } from "../policy/errors.js";
-import { isSecretLikeRelativePath } from "../policy/pathPolicy.js";
+import { directEditReadBoundary, isDirectEditProtected, isSecretLikeRelativePath } from "../policy/pathPolicy.js";
 
 const require = createRequire(import.meta.url);
 const { matcher } = require("micromatch") as {
@@ -84,6 +84,7 @@ export async function collectSearchPaths(
   const paths: string[] = [];
   const directories = new Set<string>();
   const pending = [""];
+  const boundary = config.safetyMode === "workspace-direct-edit" ? await directEditReadBoundary(workspaceRoot) : undefined;
   let visited = 0;
   for (const relativeDirectory of pending) {
     const directory = path.join(searchRoot, relativeDirectory);
@@ -101,7 +102,9 @@ export async function collectSearchPaths(
           const entryType = entry.isDirectory() ? "directory" : "file";
           if (entryType === "directory" && DEFAULT_EXCLUDED_DIRECTORIES.has(entry.name.toLowerCase())) continue;
           const workspaceRelative = path.relative(workspaceRoot, path.join(searchRoot, relative));
+          if (config.safetyMode === "workspace-direct-edit" && isDirectEditProtected(workspaceRelative)) continue;
           if (config.policy.denySecretsRead && isSecretLikeRelativePath(workspaceRelative, entryType)) continue;
+          if (boundary && !(await boundary(path.join(searchRoot, relative)).catch(() => false))) continue;
           if (entryType === "directory") {
             directories.add(relative);
             pending.push(relative);

@@ -23,11 +23,9 @@ const DENY_PATTERNS: RegExp[] = [
   /rm\s+-[^\s]*f[^\s]*r[^\s]*\s+\/workspace\b/i
 ];
 
-// Allowlist mode is meant to run exactly one trusted command with arguments,
-// never a shell pipeline. Without this check, `<allowed prefix> && anything`
-// or `<allowed prefix> | anything` passes the prefix match and still reaches
-// bash -lc, defeating the allowlist.
-const SHELL_METACHARACTER_PATTERN = /[;&|`\n\r]|\$\(|<\(|>\(/;
+// The allowlist prefix check alone cannot filter shell control operators,
+// redirection, or command substitution before the string reaches Bash.
+const SHELL_METACHARACTER_PATTERN = /[;&|`<>\n\r]|\$\(/;
 
 export function validateCommand(
   command: string,
@@ -48,7 +46,7 @@ export function validateCommand(
   if (options?.mode === "allowlist") {
     if (SHELL_METACHARACTER_PATTERN.test(command)) {
       throw new PolicyError(
-        "Command rejected by allowlist policy: shell metacharacters (;, &, |, `, $(), <(), >()) are not permitted"
+        "Command rejected by allowlist policy: shell control operators, redirection, and command substitution are not permitted"
       );
     }
     const allowed = options.allowedCommands ?? [];

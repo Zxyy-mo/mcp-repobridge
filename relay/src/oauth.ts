@@ -134,6 +134,18 @@ export async function readBoundedText(request: Request, maxBytes = 16384): Promi
   }
 }
 
+export async function readJsonObject(request: Request, allowEmpty = false): Promise<Record<string, unknown>> {
+  const raw = await readBoundedText(request);
+  if (allowEmpty && !raw) return {};
+  try {
+    const value: unknown = JSON.parse(raw);
+    if (isRecord(value)) return value;
+  } catch {
+    // Invalid JSON and non-object values share the same response.
+  }
+  throw new OAuthError(400, "invalid_request", "Expected a JSON object.");
+}
+
 function formDecode(value: string): string {
   return decodeURIComponent(value.replace(/\+/g, " "));
 }

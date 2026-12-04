@@ -6,6 +6,7 @@ import { z } from "zod";
 import type { RuntimeConfig } from "../config/config.js";
 import { PolicyError } from "../policy/errors.js";
 import { assertNotSecretLike, resolveWorkspacePath } from "../policy/pathPolicy.js";
+import { acquireProcessLock } from "../utils/processLock.js";
 import { isMissingFile, openRegularFile, readBoundedFile } from "../utils/safeFile.js";
 import { projectServiceStatePath } from "../utils/serviceState.js";
 import { captureGitWorkspaceState, sha256File } from "../utils/workspaceRevision.js";
@@ -16,8 +17,13 @@ export type CodexTaskStatus = typeof CODEX_TASK_STATUSES[number];
 export type CodexTaskPriority = "low" | "normal" | "high";
 
 export type CodexTask = z.output<typeof TaskEnvelopeSchema>["task"];
+type ClaimedCodexTask = CodexTask & { claimId: string };
+type FinishedCodexTask = CodexTask & {
+  status: Extract<CodexTaskStatus, "succeeded" | "failed" | "canceled">;
+  result: NonNullable<CodexTask["result"]>;
+};
 
-export type CodexTaskView = Omit<CodexTask, "prompt"> & {
+export type CodexTaskView = Omit<CodexTask, "prompt" | "claimId"> & {
   promptPreview: string;
   prompt?: string;
 };
@@ -65,6 +71,7 @@ const TaskEnvelopeSchema = z.object({
     updatedAt: z.iso.datetime(),
     createdBy: z.literal("mcp"),
     attempts: z.number().int().nonnegative(),
+    claimId: z.uuid().optional(),
     idempotencyKey: z.string().optional(),
     baseline: z.object({
       capturedAt: z.iso.datetime(),
@@ -251,66 +258,88 @@ export async function readCodexTask(config: RuntimeConfig, taskId: string): Prom
 }
 
 export async function cancelCodexTask(config: RuntimeConfig, taskId: string, reason?: string): Promise<CodexTask> {
-  const task = await readCodexTask(config, taskId);
-  if (TERMINAL_STATUSES.has(task.status)) return task;
-  const now = new Date().toISOString();
-  const updated: CodexTask = {
-    ...task,
-    status: task.status === "running" ? "running" : "canceled",
-    updatedAt: now,
-    cancellation: {
-      requestedAt: now,
-      reason: reason?.trim() || undefined
-    }
-  };
-  await writeTask(config, updated);
-  return updated;
+  assertValidTaskId(taskId);
+  return withTaskTransition(config, async () => {
+    const task = await readCodexTask(config, taskId);
+    if (TERMINAL_STATUSES.has(task.status) || task.cancellation) return task;
+    const now = new Date().toISOString();
+    const updated: CodexTask = {
+      ...task,
+      status: task.status === "running" ? "running" : "canceled",
+      updatedAt: now,
+      cancellation: {
+        requestedAt: now,
+        reason: reason?.trim() || undefined
+      }
+    };
+    await writeTask(config, updated);
+    return updated;
+  });
 }
 
 export async function claimNextCodexTask(
   config: RuntimeConfig,
   worker: { workerId: string; pid?: number }
-): Promise<CodexTask | undefined> {
+): Promise<ClaimedCodexTask | undefined> {
   ensureHandoffEnabled(config);
   const tasks = await listCodexTasks(config, { status: "queued", limit: config.codexHandoff.maxTasksListed });
-  for (const task of tasks.reverse()) {
-    const latest = await readCodexTask(config, task.id);
-    if (latest.status !== "queued") continue;
-    const running: CodexTask = {
-      ...latest,
-      status: "running",
-      attempts: latest.attempts + 1,
-      updatedAt: new Date().toISOString(),
-      worker: {
-        workerId: worker.workerId,
-        pid: worker.pid,
-        startedAt: new Date().toISOString(),
-        command: config.codexHandoff.codexCommand,
-        args: config.codexHandoff.codexArgs
-      }
-    };
-    await writeTask(config, running);
-    return running;
-  }
-  return undefined;
+  if (tasks.length === 0) return undefined;
+  return withTaskTransition(config, async () => {
+    for (const task of tasks.reverse()) {
+      const latest = await readCodexTask(config, task.id);
+      if (latest.status !== "queued") continue;
+      const now = new Date().toISOString();
+      const running: ClaimedCodexTask = {
+        ...latest,
+        status: "running",
+        attempts: latest.attempts + 1,
+        claimId: randomUUID(),
+        updatedAt: now,
+        worker: {
+          workerId: worker.workerId,
+          pid: worker.pid,
+          startedAt: now,
+          command: config.codexHandoff.codexCommand,
+          args: config.codexHandoff.codexArgs
+        }
+      };
+      await writeTask(config, running);
+      return running;
+    }
+    return undefined;
+  });
 }
 
 export async function finishCodexTask(
   config: RuntimeConfig,
-  taskId: string,
-  status: Extract<CodexTaskStatus, "succeeded" | "failed" | "canceled">,
-  result: CodexTask["result"]
-): Promise<CodexTask> {
-  if (!result) throw new Error("Codex task result is required");
-  const task = await readCodexTask(config, taskId);
-  const finished: CodexTask = {
-    ...task,
-    status,
-    updatedAt: new Date().toISOString(),
-    result
-  };
-  await writeTask(config, finished);
-  return finished;
+  claim: Pick<ClaimedCodexTask, "id" | "claimId">,
+  result: NonNullable<CodexTask["result"]>
+): Promise<FinishedCodexTask> {
+  return withTaskTransition(config, async () => {
+    const task = await readCodexTask(config, claim.id);
+    if (task.status !== "running" || task.claimId !== claim.claimId) {
+      throw new PolicyError("Codex task is no longer held by this worker claim");
+    }
+    const canceled = Boolean(task.cancellation) || result.canceled;
+    const finished: FinishedCodexTask = {
+      ...task,
+      status: canceled ? "canceled" : result.exitCode === 0 && !result.timedOut ? "succeeded" : "failed",
+      updatedAt: new Date().toISOString(),
+      result
+    };
+    await writeTask(config, finished);
+    return finished;
+  });
+}
+
+async function withTaskTransition<T>(config: RuntimeConfig, transition: () => Promise<T>): Promise<T> {
+  const { queueRoot } = await ensureQueuePaths(config);
+  const release = await acquireProcessLock(path.join(queueRoot, "transitions.sqlite"), 15_000);
+  try {
+    return await transition();
+  } finally {
+    release();
+  }
 }
 
 export async function writeCodexTaskLog(config: RuntimeConfig, taskId: string, content: string): Promise<string> {
@@ -372,8 +401,9 @@ export async function tailCodexTaskLog(
 
 export function taskToView(task: CodexTask, options: { includePrompt?: boolean } = {}): CodexTaskView {
   const promptPreview = task.prompt.length > 500 ? `${task.prompt.slice(0, 500)}...` : task.prompt;
+  const { claimId: _claimId, ...taskFields } = task;
   const view: CodexTaskView = {
-    ...task,
+    ...taskFields,
     promptPreview
   };
   if (!options.includePrompt) {
