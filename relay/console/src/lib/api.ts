@@ -15,6 +15,7 @@ export class ApiError extends Error {
 export type ConnectorAuthMode = "bearer" | "oauth";
 
 export type ConnectorSummary = {
+  mcpUrl: string;
   connectorId: string;
   label: string | null;
   createdAt: string;
@@ -64,6 +65,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, {
     ...init,
     credentials: "same-origin",
+    cache: "no-store",
     headers
   });
   if (response.status === 204) return undefined as T;
@@ -95,8 +97,10 @@ export function logout(): Promise<{ ok: true }> {
 }
 
 export async function listConnectors(): Promise<ConnectorSummary[]> {
-  const body = await request<{ connectors: ConnectorSummary[] }>("/admin/connectors");
-  return body.connectors;
+  const body = await request<{ publicOrigin: string; connectors: Omit<ConnectorSummary, "mcpUrl">[] }>("/admin/connectors");
+  return body.connectors.map(connector => ({
+    ...connector, mcpUrl: `${body.publicOrigin}/mcp/${encodeURIComponent(connector.connectorId)}`
+  }));
 }
 
 export type ProvisionResult = {
@@ -179,8 +183,4 @@ export function revokeConnector(connectorId: string): Promise<void> {
 function generateConnectorId(): string {
   const bytes = crypto.getRandomValues(new Uint8Array(9));
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
-}
-
-export function mcpUrlFor(connectorId: string): string {
-  return `${window.location.origin}/mcp/${encodeURIComponent(connectorId)}`;
 }

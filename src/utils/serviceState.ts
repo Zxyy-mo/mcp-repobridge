@@ -15,7 +15,8 @@ export function projectServiceStatePath(projectRoot: string, ...segments: string
   const stateRoot = configuredRoot
     ? path.resolve(configuredRoot)
     : process.env.VITEST
-      ? path.join(realpathSync(os.tmpdir()), `mcp-repobridge-vitest-${process.getuid?.() ?? "user"}`)
+      ? process.platform === "win32" ? path.join(os.homedir(), ".mcp-repobridge", "test-state")
+        : path.join(realpathSync(os.tmpdir()), `mcp-repobridge-vitest-${process.getuid?.() ?? "user"}`)
       : path.join(realpathSync(os.homedir()), ".local", "state", "mcp-repobridge");
   const workspaceId = createHash("sha256").update(canonicalRoot).digest("hex");
   return path.join(stateRoot, "projects", workspaceId, ...segments);

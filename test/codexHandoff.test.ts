@@ -1,5 +1,6 @@
 import fs from "node:fs/promises";
 import { execFile as execFileCallback } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -11,9 +12,19 @@ import {
   codexTaskStatusTool,
   codexTaskTailTool
 } from "../src/tools/codexTasks.js";
-import { claimNextCodexTask, ensureQueuePaths, finishCodexTask, readCodexTask } from "../src/codexHandoff/taskStore.js";
+import {
+  cancelCodexTask,
+  claimNextCodexTask,
+  ensureQueuePaths,
+  finishCodexTask,
+  readCodexTask,
+  reconcileExitedManagedWorkerTasks,
+  updateTaskPermission,
+  writeCodexTaskLog
+} from "../src/codexHandoff/taskStore.js";
 import { processNextCodexTask } from "../src/codexHandoff/worker.js";
-import { listWorkerHeartbeats } from "../src/codexHandoff/workerHeartbeat.js";
+import { listWorkerHeartbeats, writeWorkerHeartbeat } from "../src/codexHandoff/workerHeartbeat.js";
+import { workspaceBootstrapTool } from "../src/tools/workspaceBootstrap.js";
 import { ConfigSchema, loadConfig } from "../src/config/config.js";
 import { buildRuntimeConfig } from "../src/control/bridgeController.js";
 import { captureGitWorkspaceState } from "../src/utils/workspaceRevision.js";
@@ -22,6 +33,35 @@ import { testConfig } from "./helpers.js";
 const execFile = promisify(execFileCallback);
 
 describe("Codex handoff", () => {
+  it("routes approval and idle log readers to status and stops at terminal EOF", async () => {
+    const config = testConfig(await makeWorkspace(), { audit: { enabled: false }, safetyMode: "sandbox-plus-handoff",
+      codexHandoff: { enabled: true, agents: { claude: process.execPath } } });
+    const { task } = await codexTaskCreateTool(config, { providerId: "claude", title: "Polling", prompt: "test" });
+    const claim = await claimNextCodexTask(config, { managed: true, workerId: "poll-test" });
+    const args = { taskId: task.id };
+    const id = randomUUID(), since = new Date().toISOString();
+    await updateTaskPermission(config, task.id, { claimId: claim!.claimId, permission: {
+      id, title: "private command", kind: "execute", requestedAt: since } });
+    await writeCodexTaskLog(config, task.id, "1234");
+    const status = await codexTaskStatusTool(config, args);
+    const tail = await codexTaskTailTool(config, { ...args, offset: 0, bytes: 2 });
+    expect(status.task.awaitingLocalApproval).toEqual({ since, kind: "execute" });
+    expect(tail.awaitingLocalApproval).toEqual(status.task.awaitingLocalApproval);
+    expect(tail.nextAction).toEqual(status.nextAction);
+    expect(tail.nextAction).toMatchObject({ tool: "codex_task_status", arguments: args, reason: expect.stringMatching(/user.*Studio/) });
+    expect(JSON.stringify(tail)).not.toContain("private command");
+    await updateTaskPermission(config, task.id, { id, decision: "allow" });
+    const idle = await codexTaskTailTool(config, { ...args, offset: 4 });
+    expect(idle.awaitingLocalApproval).toBeUndefined();
+    expect(idle).toMatchObject({ taskId: task.id, bytesRead: 0,
+      nextAction: { tool: "codex_task_status", arguments: args, reason: expect.stringContaining("Wait") } });
+    await finishCodexTask(config, claim!, { finishedAt: since, exitCode: 0, signal: null, timedOut: false, truncated: false,
+      canceled: false, stdoutTail: "", stderrTail: "", logPath: "", changedFiles: [], preexistingChanges: [] });
+    expect((await codexTaskTailTool(config, { ...args, offset: 0, bytes: 2 })).nextAction)
+      .toMatchObject({ tool: "codex_task_tail", arguments: { taskId: task.id, offset: 2 } });
+    expect((await codexTaskTailTool(config, { ...args, offset: 2 })).nextAction).toBeUndefined();
+  });
+
   it("is disabled by default", async () => {
     const root = await makeWorkspace();
     const config = testConfig(root, { audit: { enabled: false } });
@@ -30,6 +70,39 @@ describe("Codex handoff", () => {
       title: "Implement feature",
       prompt: "Change the code."
     })).rejects.toThrow(/disabled/);
+  });
+
+  it("binds Studio trust to one active claim/session and revokes it before the next permission", async () => {
+    const root = await makeWorkspace();
+    const config = testConfig(root, { safetyMode: "sandbox-plus-handoff", audit: { enabled: false },
+      codexHandoff: { enabled: true, agents: { agy: process.execPath } } });
+    const { task } = await codexTaskCreateTool(config, { providerId: "agy", title: "Approval scope", prompt: "Read then edit" });
+    const claim = await claimNextCodexTask(config, { managed: true, workerId: "scope-test" });
+    expect(claim?.id).toBe(task.id);
+    const claimId = claim!.claimId, sessionScope = randomUUID();
+    const publish = (scope = sessionScope) => updateTaskPermission(config, task.id, { claimId,
+      permission: { id: randomUUID(), sessionScope: scope, title: "Next operation" } });
+    const act = (id: string, decision: "trust-task" | "revoke") => updateTaskPermission(config, task.id, { id, decision });
+    await publish();
+    const first = (await readCodexTask(config, task.id)).permission!.id;
+    await act(first, "trust-task");
+    await updateTaskPermission(config, task.id, { claimId });
+    expect(await publish()).toBe("auto-allowed");
+    const publicView = (await codexTaskStatusTool(config, { taskId: task.id })).task;
+    for (const key of ["permission", "permissionGrant", "claimId"]) expect(publicView).not.toHaveProperty(key);
+    await expect(updateTaskPermission(config, task.id, { claimId: randomUUID(), permission: {
+      id: randomUUID(), sessionScope, title: "Stale worker" } })).rejects.toThrow(/claim expired/);
+    expect(await publish(randomUUID())).toBeUndefined();
+    await updateTaskPermission(config, task.id, { claimId });
+    await expect(act(randomUUID(), "revoke")).rejects.toThrow(/approval expired/);
+    await act(first, "revoke");
+    expect(await publish()).toBeUndefined();
+    const second = (await readCodexTask(config, task.id)).permission!.id;
+    await act(second, "trust-task");
+    await expect(act(first, "revoke")).rejects.toThrow(/approval expired/);
+    await codexTaskCancelTool(config, { taskId: task.id });
+    expect((await readCodexTask(config, task.id)).permissionGrant).toBeUndefined();
+    await expect(publish()).rejects.toThrow(/not awaiting approval/);
   });
 
   it("uses exec-local approval policy and migrates only the former defaults", async () => {
@@ -487,6 +560,162 @@ describe("Codex handoff", () => {
     } finally {
       restoreEnv(previousEnv);
     }
+  });
+
+  it("routes codex_task_create deterministically to managed codex, preserves idempotency, and guards unmanaged cancel", async () => {
+    const root = await makeWorkspace();
+    const initialConfig = testConfig(root, {
+      safetyMode: "sandbox-plus-handoff",
+      audit: { enabled: false },
+      codexHandoff: { enabled: true }
+    });
+
+    // 1. Submitted before managed agents are enabled -> lands in legacy unmanaged queue.
+    const legacy = await codexTaskCreateTool(initialConfig, {
+      title: "Review before agents enabled",
+      prompt: "Review the repository.",
+      idempotencyKey: "review-flow-1"
+    });
+    expect(legacy.task.providerId).toBeUndefined();
+
+    // 2. User later enables managed codex agent and starts the Studio-managed worker.
+    const managedConfig = testConfig(root, {
+      safetyMode: "sandbox-plus-handoff",
+      audit: { enabled: false },
+      codexHandoff: { enabled: true, agents: { codex: process.execPath } }
+    });
+    await writeWorkerHeartbeat(managedConfig, {
+      workerId: "studio-worker-test",
+      pid: process.pid,
+      status: "idle",
+      managed: true
+    });
+
+    // 3. Retrying the exact same codex_task_create with the same idempotencyKey reuses cleanly (no digest conflict).
+    const retried = await codexTaskCreateTool(managedConfig, {
+      title: "Review before agents enabled",
+      prompt: "Review the repository.",
+      idempotencyKey: "review-flow-1"
+    });
+    expect(retried.reused).toBe(true);
+    expect(retried.task.id).toBe(legacy.task.id);
+    expect(retried.workerOnline).toBe(false);
+
+    // 4. Status on the legacy queued task explicitly flags workerMismatch instead of misleadingly waiting.
+    const legacyStatus = await codexTaskStatusTool(managedConfig, { taskId: legacy.task.id });
+    expect(legacyStatus).toMatchObject({
+      workerOnline: false,
+      workerMismatch: true,
+      managedAgents: ["codex"],
+      nextAction: { tool: "codex_task_cancel" }
+    });
+
+    // 5. workspace_bootstrap distinguishes managed vs unmanaged workers and queued tasks.
+    const bootstrap = await workspaceBootstrapTool(managedConfig);
+    expect(bootstrap.handoff).toMatchObject({
+      enabled: true,
+      workerOnline: true,
+      managedWorkerOnline: true,
+      unmanagedWorkerOnline: false,
+      managedAgents: ["codex"],
+      recommendedCreateTool: "agent_task_create",
+      unmanagedQueued: 1,
+      managedQueued: 0
+    });
+
+    // 6. Studio cancel guard cancels queued unmanaged tasks and is idempotent on repeat cancel.
+    const firstCancel = await cancelCodexTask(managedConfig, legacy.task.id, "Canceled in Studio", { onlyManagedOrQueued: true });
+    expect(firstCancel.status).toBe("canceled");
+    const repeatCancel = await cancelCodexTask(managedConfig, legacy.task.id, "Canceled in Studio", { onlyManagedOrQueued: true });
+    expect(repeatCancel.status).toBe("canceled");
+
+    // 7. Subsequent codex_task_create deterministically routes to managed codex even if a stale CLI heartbeat exists.
+    await writeWorkerHeartbeat(managedConfig, {
+      workerId: "stale-cli-worker",
+      pid: process.pid,
+      status: "idle",
+      managed: false
+    });
+    const routed = await codexTaskCreateTool(managedConfig, {
+      title: "Review after codex enabled",
+      prompt: "Review the repository with managed codex."
+    });
+    expect(routed.task.providerId).toBe("codex");
+    expect(routed.workerOnline).toBe(true);
+    expect(routed.routedToManagedProvider).toBe("codex");
+    const claimed = await claimNextCodexTask(managedConfig, { managed: true, workerId: "studio-worker-test" });
+    expect(claimed?.id).toBe(routed.task.id);
+
+    // 8. A running unmanaged task cannot be canceled via Studio's onlyManagedOrQueued guard.
+    const manualQueued = await codexTaskCreateTool(initialConfig, {
+      title: "Manual CLI running task",
+      prompt: "Run via manual worker."
+    });
+    const manualClaimed = await claimNextCodexTask(initialConfig, { managed: false, workerId: "manual-cli" });
+    expect(manualClaimed?.id).toBe(manualQueued.task.id);
+    await expect(
+      cancelCodexTask(managedConfig, manualQueued.task.id, "Studio cancel", { onlyManagedOrQueued: true })
+    ).rejects.toThrow(/Only local agent tasks or queued unmanaged tasks/);
+  });
+
+  it("finalizes orphaned running managed tasks when their owning worker exits", async () => {
+    const workspaceRoot = await makeWorkspace();
+    const config = testConfig(workspaceRoot, {
+      safetyMode: "sandbox-plus-handoff",
+      audit: { enabled: false },
+      codexHandoff: { enabled: true, agents: { codex: process.execPath } }
+    });
+
+    const first = await codexTaskCreateTool(config, {
+      providerId: "codex",
+      title: "Orphaned approval task",
+      prompt: "Wait for approval then simulate worker crash."
+    });
+    const firstClaim = await claimNextCodexTask(config, { workerId: "studio-worker-4242", pid: 4242, managed: true });
+    expect(firstClaim?.id).toBe(first.task.id);
+    await updateTaskPermission(config, first.task.id, {
+      claimId: firstClaim!.claimId,
+      permission: { id: randomUUID(), title: "Pending edit", kind: "edit", requestedAt: new Date().toISOString() }
+    });
+
+    const second = await codexTaskCreateTool(config, {
+      providerId: "codex",
+      title: "Orphaned canceling task",
+      prompt: "Canceled right before worker exit."
+    });
+    const secondClaim = await claimNextCodexTask(config, { workerId: "studio-worker-4242", pid: 4242, managed: true });
+    expect(secondClaim?.id).toBe(second.task.id);
+    await cancelCodexTask(config, second.task.id, "Stopped in Studio", { onlyManagedOrQueued: true });
+
+    const otherWorkerTask = await codexTaskCreateTool(config, {
+      providerId: "codex",
+      title: "Live other worker task",
+      prompt: "Owned by a different worker."
+    });
+    const otherClaim = await claimNextCodexTask(config, { workerId: "studio-worker-9999", pid: 9999, managed: true });
+    expect(otherClaim?.id).toBe(otherWorkerTask.task.id);
+
+    const finalized = await reconcileExitedManagedWorkerTasks(config, {
+      workerId: "studio-worker-4242",
+      pid: 4242,
+      exitCode: 137,
+      signal: "SIGKILL"
+    });
+    expect(finalized.map((t) => t.id).sort()).toEqual([first.task.id, second.task.id].sort());
+
+    const afterFirst = await readCodexTask(config, first.task.id);
+    expect(afterFirst.status).toBe("failed");
+    expect(afterFirst.permission).toBeUndefined();
+    expect(afterFirst.permissionGrant).toBeUndefined();
+    expect(afterFirst.result?.signal).toBe("SIGKILL");
+    expect(afterFirst.result?.stderrTail).toContain("SIGKILL");
+
+    const afterSecond = await readCodexTask(config, second.task.id);
+    expect(afterSecond.status).toBe("canceled");
+    expect(afterSecond.result?.canceled).toBe(true);
+
+    const afterOther = await readCodexTask(config, otherWorkerTask.task.id);
+    expect(afterOther.status).toBe("running");
   });
 });
 

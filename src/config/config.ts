@@ -8,6 +8,12 @@ const DEFAULT_CODEX_ARGS = ["exec", "-c", 'approval_policy="never"', "--sandbox"
 const LEGACY_DEFAULT_CODEX_ARGS = ["exec", "--sandbox", "workspace-write", "--ask-for-approval", "never", "--json", "-"];
 
 export const SafetyModeSchema = z.enum(["read-only-sandbox", "read-only-strict", "sandbox-plus-handoff", "workspace-direct-edit"]);
+export const AgentIdSchema = z.enum(["agy", "claude", "codex"]);
+export type AgentId = z.infer<typeof AgentIdSchema>;
+export const AgentPathsSchema = z.partialRecord(AgentIdSchema, z.string().max(4096).refine(
+  (value) => path.isAbsolute(value), "Agent executable must be an absolute local path"
+));
+export type AgentPaths = z.infer<typeof AgentPathsSchema>;
 
 const ExtensionsSchema = z.object({
   enabled: z.boolean().default(false),
@@ -148,6 +154,7 @@ export const ConfigSchema = z.object({
   extensions: ExtensionsSchema,
   codexHandoff: z.object({
     enabled: z.boolean().default(false),
+    agents: AgentPathsSchema.optional(),
     queuePath: z.string().min(1).optional(),
     maxPromptBytes: z.number().int().positive().default(24000),
     maxResultBytes: z.number().int().positive().default(200000),
@@ -173,7 +180,13 @@ export const ConfigSchema = z.object({
       "TEMP",
       "TMP",
       "SHELL",
-      "CODEX_HOME"
+      "CODEX_HOME",
+      "HTTP_PROXY",
+      "HTTPS_PROXY",
+      "NO_PROXY",
+      "http_proxy",
+      "https_proxy",
+      "no_proxy"
     ]),
     allowedEnvPrefixes: z.array(z.string()).default(["CODEX_"])
   }).transform((handoff) => {
@@ -207,7 +220,13 @@ export const ConfigSchema = z.object({
       "TEMP",
       "TMP",
       "SHELL",
-      "CODEX_HOME"
+      "CODEX_HOME",
+      "HTTP_PROXY",
+      "HTTPS_PROXY",
+      "NO_PROXY",
+      "http_proxy",
+      "https_proxy",
+      "no_proxy"
     ],
     allowedEnvPrefixes: ["CODEX_"]
   })),
@@ -216,6 +235,7 @@ export const ConfigSchema = z.object({
     authMode: z.enum(["bearer", "oauth"]).default("bearer"),
     connectorId: z.string().min(1).optional(),
     relayBaseUrl: z.string().min(1).optional(),
+    proxyUrl: z.string().min(1).max(1024).optional(),
     pairingSecretEnv: z.string().default("SECURE_MCP_RELAY_PAIRING_SECRET"),
     localAuthHeaderEnv: z.string().regex(ENV_NAME_PATTERN).default("SECURE_MCP_TOKEN"),
     localMcpUrl: z.string().min(1).optional(),

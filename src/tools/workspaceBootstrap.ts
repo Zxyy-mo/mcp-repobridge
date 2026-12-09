@@ -1,6 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import type { RuntimeConfig } from "../config/config.js";
+import { AgentIdSchema, type RuntimeConfig } from "../config/config.js";
 import { auditToolCall } from "../audit/auditLog.js";
 import { listCodexTasks } from "../codexHandoff/taskStore.js";
 import { listWorkerHeartbeats } from "../codexHandoff/workerHeartbeat.js";
@@ -138,11 +138,22 @@ async function inspectHandoff(config: RuntimeConfig) {
     listWorkerHeartbeats(config),
     listCodexTasks(config, { limit: config.codexHandoff.maxTasksListed })
   ]);
+  const managedProviders = config.safetyMode === "sandbox-plus-handoff"
+    ? AgentIdSchema.options.filter((id) => Boolean(config.codexHandoff.agents?.[id]))
+    : [];
+  const managedWorkerOnline = heartbeat.workers.some((worker) => worker.online && worker.managed);
+  const unmanagedWorkerOnline = heartbeat.workers.some((worker) => worker.online && !worker.managed);
   return {
     enabled: true,
     workerOnline: heartbeat.online,
+    managedWorkerOnline,
+    unmanagedWorkerOnline,
+    managedAgents: managedProviders,
+    recommendedCreateTool: managedProviders.length > 0 ? "agent_task_create" : "codex_task_create",
     workers: heartbeat.workers,
     queued: tasks.filter((task) => task.status === "queued").length,
+    managedQueued: tasks.filter((task) => task.status === "queued" && Boolean(task.providerId)).length,
+    unmanagedQueued: tasks.filter((task) => task.status === "queued" && !task.providerId).length,
     running: tasks.filter((task) => task.status === "running").length,
     workerCommand: "npm run --silent codex-worker -- --config <runtime.config.json>"
   };

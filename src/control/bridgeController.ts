@@ -8,25 +8,30 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { z } from "zod";
-import { ConfigSchema, enforceSafetyMode, SafetyModeSchema, type RuntimeConfig } from "../config/config.js";
+import { ConfigSchema, enforceSafetyMode, SafetyModeSchema, type AgentPaths, type RuntimeConfig } from "../config/config.js";
 import { readBoundedResponseBytes } from "../net/boundedResponse.js";
-import { formatNetworkError, proxyAwareFetch } from "../net/envProxy.js";
+import { formatNetworkError, normalizeRelayProxyUrl, proxyAwareFetch, proxyEnvOverride } from "../net/envProxy.js";
 import { defaultSandboxContainerName } from "../sandbox/dockerArgs.js";
 import { WorkspaceEditService } from "../workspaceEdit/service.js";
 import { registeredToolNamesForConfig } from "../server/mcpServer.js";
 import { readAuditLogTail, readLastFileLines } from "../tools/auditLogTail.js";
-import { isInside } from "../codexHandoff/privateState.js";
+import { isInside, renameWithWindowsRetry } from "../codexHandoff/privateState.js";
 import { acquireProcessLock } from "../utils/processLock.js";
 import { ensureSafeDirectory, isMissingFile, openRegularFile, readBoundedFile } from "../utils/safeFile.js";
 import { projectServiceStatePath } from "../utils/serviceState.js";
+import { windowsDirectory } from "../utils/windowsFiles.js";
+import {
+  DEFAULT_RELAY_ADMIN_TOKEN_ENV, DEFAULT_RELAY_PAIRING_SECRET_ENV, RelayAuthModeSchema, RelayConnectorStateSchema,
+  addsRelayCapabilities, assertRelayAuth, historicalCapabilities, relayCapabilities, rotatedCredentials,
+  type RelayCapability, type RelayConnectorState
+} from "./relayAuthorization.js";
 import { CLIENT_PRESET_SETTINGS } from "./clientPresetSettings.js";
 
 const execFileAsync = promisify(execFile);
 
 export const DEFAULT_MCP_PORT = 8765;
 export const DEFAULT_TOKEN_ENV = "SECURE_MCP_TOKEN";
-export const DEFAULT_RELAY_ADMIN_TOKEN_ENV = "RELAY_ADMIN_TOKEN";
-export const DEFAULT_RELAY_PAIRING_SECRET_ENV = "SECURE_MCP_RELAY_PAIRING_SECRET";
+export { DEFAULT_RELAY_ADMIN_TOKEN_ENV, DEFAULT_RELAY_PAIRING_SECRET_ENV } from "./relayAuthorization.js";
 export const DEFAULT_RELAY_BASE_URL_ENV = "RELAY_BASE_URL";
 
 const ClientPresetSchema = z.enum([
@@ -35,20 +40,6 @@ const ClientPresetSchema = z.enum([
   "local-cli",
   "chatgpt"
 ]);
-
-const RelayAuthModeSchema = z.enum(["bearer", "oauth"]);
-
-const RelayConnectorStateSchema = z.object({
-  connectorId: z.string().min(1).max(256),
-  relayBaseUrl: z.string().url(),
-  pairingSecret: z.string().min(1).max(2048),
-  pairingSecretEnv: z.string().min(1).max(128).default(DEFAULT_RELAY_PAIRING_SECRET_ENV),
-  adminTokenEnv: z.string().min(1).max(128).default(DEFAULT_RELAY_ADMIN_TOKEN_ENV),
-  authMode: RelayAuthModeSchema.default("bearer"),
-  authGeneration: z.string().min(1).max(128).optional(),
-  createdAt: z.string().optional(),
-  rotatedAt: z.string().optional()
-});
 
 const StoppedProcessRecordSchema = z.object({
   kind: z.enum(["tunnel", "runtime"]),
@@ -184,6 +175,7 @@ export type BridgeStartOptions = {
   maxConcurrentMcpProcesses?: number | string;
   extensionSafeEnvKeys?: string | string[];
   codexHandoff?: boolean | string;
+  handoffAgents?: AgentPaths;
   enableCodexHandoff?: boolean | string;
   codexQueuePath?: string;
   codexMaxPromptBytes?: number | string;
@@ -201,6 +193,7 @@ export type BridgeStartOptions = {
   codexAllowedEnvKeys?: string | string[];
   codexAllowedEnvPrefixes?: string | string[];
   relayBaseUrl?: string;
+  relayProxyUrl?: string;
   relayConnectorId?: string;
   relayAuthMode?: RelayAuthMode;
   relayLabel?: string;
@@ -220,22 +213,13 @@ export type BridgeStartOptions = {
   baseConfig?: RuntimeConfig;
 };
 
-export type RelayConnectorState = {
-  connectorId: string;
-  relayBaseUrl: string;
-  pairingSecret: string;
-  pairingSecretEnv: string;
-  adminTokenEnv: string;
-  authMode: RelayAuthMode;
-  authGeneration?: string;
-  createdAt?: string;
-  rotatedAt?: string;
-};
+export type { RelayConnectorState } from "./relayAuthorization.js";
 
 type RelayStartupPlan = {
   connector: RelayConnectorState;
   commit?: () => Promise<RelayConnectorState>;
   persistAfterAttach?: true;
+  extensionConfig?: Partial<RuntimeConfig["extensions"]>;
 };
 
 export type TunnelState = {
@@ -284,6 +268,7 @@ export type BridgeState = {
 };
 
 export type BridgeConfigSummary = {
+  handoffAgents?: AgentPaths;
   port: number;
   host: string;
   authMode: RuntimeConfig["server"]["authMode"];
@@ -303,6 +288,7 @@ export type BridgeConfigSummary = {
   relayEnabled: boolean;
   relayAuthMode?: RelayAuthMode;
   relayBaseUrl?: string;
+  relayProxyUrl?: string;
   relayConnectorId?: string;
 };
 
@@ -369,8 +355,21 @@ export type AuditLogEntry = {
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = path.resolve(MODULE_DIR, "..", "..");
 
+function resolveConfiguredRelayProxyUrl(
+  explicit: string | undefined,
+  fallback?: string
+): string | undefined {
+  if (explicit !== undefined) {
+    const trimmed = explicit.trim();
+    return trimmed ? normalizeRelayProxyUrl(trimmed) : undefined;
+  }
+  const fallbackTrimmed = fallback?.trim();
+  return fallbackTrimmed ? normalizeRelayProxyUrl(fallbackTrimmed) : undefined;
+}
+
 function childEnv(options: BridgeStartOptions, extra: Record<string, string>): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env, ...extra };
+  const configuredProxy = resolveConfiguredRelayProxyUrl(options.relayProxyUrl, options.baseConfig?.relay.proxyUrl);
+  const env: NodeJS.ProcessEnv = { ...proxyEnvOverride(configuredProxy, process.env), ...extra };
   for (const name of [DEFAULT_RELAY_ADMIN_TOKEN_ENV, options.relayAdminTokenEnv]) {
     if (name) delete env[name];
   }
@@ -552,6 +551,7 @@ export function buildRuntimeConfig(
       ...(rawOptions.extensionConfig ?? {})
     },
     codexHandoff: {
+      agents: options.handoffAgents ?? base?.codexHandoff.agents,
       enabled: options.codexHandoff !== undefined || options.enableCodexHandoff !== undefined
         ? parseBool(options.codexHandoff, false) || parseBool(options.enableCodexHandoff, false)
         : (base?.codexHandoff.enabled ?? false),
@@ -580,7 +580,13 @@ export function buildRuntimeConfig(
         "TEMP",
         "TMP",
         "SHELL",
-        "CODEX_HOME"
+        "CODEX_HOME",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy"
       ],
       allowedEnvPrefixes: splitList(options.codexAllowedEnvPrefixes) ?? base?.codexHandoff.allowedEnvPrefixes ?? ["CODEX_"]
     },
@@ -589,6 +595,7 @@ export function buildRuntimeConfig(
       authMode: relayAuthMode,
       connectorId: relayConnector?.connectorId,
       relayBaseUrl: relayConnector?.relayBaseUrl,
+      proxyUrl: resolveConfiguredRelayProxyUrl(options.relayProxyUrl, base?.relay.proxyUrl),
       pairingSecretEnv: relayConnector?.pairingSecretEnv ?? options.relayPairingSecretEnv ?? base?.relay.pairingSecretEnv ?? DEFAULT_RELAY_PAIRING_SECRET_ENV,
       localAuthHeaderEnv: tokenEnv,
       localMcpUrl: options.relayLocalMcpUrl ?? base?.relay.localMcpUrl,
@@ -687,6 +694,7 @@ function canonicalizeSystemPath(resolved: string): string {
 }
 
 async function assertPrivateStateDirectory(dir: string): Promise<void> {
+  if (process.platform === "win32") windowsDirectory(dir, false, true);
   const stat = await fs.lstat(dir);
   if (!stat.isDirectory() || stat.isSymbolicLink() ||
     (process.getuid && (stat.uid !== process.getuid() || (stat.mode & 0o022) !== 0))) {
@@ -726,7 +734,7 @@ export async function writePrivateFileAtomic(
     if (preRenameStat && (preRenameStat.isSymbolicLink() || !preRenameStat.isFile())) {
       throw new Error(`Refusing to overwrite symlink or non-regular file: ${targetPath}`);
     }
-    await fs.rename(tempPath, targetPath);
+    await renameWithWindowsRetry(tempPath, targetPath);
     return targetPath;
   } catch (error) {
     await handle.close().catch(() => undefined);
@@ -907,9 +915,9 @@ async function preflightStartOptions(
   bindDirectEditWorkspace(preflightConfig, options, runtimeEntry);
 
   if (tunnelMode === "worker-relay") {
-    const relayPlan = await prepareRelayConnector(options, realStateDir);
+    const relayPlan = await prepareRelayConnector(options, realStateDir, relayCapabilities(preflightConfig));
     buildRuntimeConfig(projectRoot, port, tokenEnv, { ...options, extensionConfig }, relayPlan.connector);
-    return relayPlan;
+    return { ...relayPlan, extensionConfig };
   }
 }
 
@@ -1097,7 +1105,7 @@ async function startBridgeUnlocked(
     : undefined;
   let relayConnector = relayPlan?.connector;
 
-  const extensionConfig = options.extensionsConfig
+  const extensionConfig = relayPlan ? relayPlan.extensionConfig : options.extensionsConfig
     ? await loadExtensionConfig(path.resolve(options.extensionsConfig))
     : options.extensionConfigValue;
   const config = buildRuntimeConfig(projectRoot, port, tokenEnv, { ...options, extensionConfig }, relayConnector);
@@ -1456,13 +1464,20 @@ async function rotateBridgeUnlocked(options: BridgeStartOptions): Promise<Bridge
     projectRoot: targetProjectRoot,
     port: targetPort
   };
-  buildRuntimeConfig(
+  const rotateConfig = buildRuntimeConfig(
     targetProjectRoot,
     targetPort,
     rotateStartOptions.tokenEnv ?? existingRuntimeConfig.server.authTokenEnv ?? DEFAULT_TOKEN_ENV,
     { ...rotateStartOptions, extensionConfig },
     existingRelayState
   );
+  if (existingRelayState?.authMode === "oauth") {
+    const requested = relayCapabilities(rotateConfig);
+    const authorized = existingRelayState.authorizedCapabilities ?? historicalCapabilities(existingRuntimeConfig, existingRelayState);
+    if (addsRelayCapabilities(authorized, requested) || requested.join() !== relayCapabilities(existingRuntimeConfig).join()) {
+      throw new Error("Use bridge restart to change OAuth capabilities before rotating the pairing secret.");
+    }
+  }
 
   // Validate and rotate the Worker Relay pairing secret BEFORE stopping the
   // currently running bridge, requiring operator approval of the relay endpoint.
@@ -1491,7 +1506,7 @@ async function rotateBridgeUnlocked(options: BridgeStartOptions): Promise<Bridge
       relayConnectorId: rotatedRelayConnector?.connectorId ?? rotateStartOptions.relayConnectorId,
       relayAuthMode: rotatedRelayConnector?.authMode ?? rotateStartOptions.relayAuthMode
     },
-    rotatedRelayConnector ? { relayPlan: { connector: rotatedRelayConnector } } : undefined
+    rotatedRelayConnector ? { relayPlan: { connector: rotatedRelayConnector, extensionConfig } } : undefined
   );
 }
 
@@ -1571,6 +1586,7 @@ export async function readRecentAuditEntries(projectRootInput: string, limit = 5
 
 function summarizeConfig(config: RuntimeConfig): BridgeConfigSummary {
   return {
+    handoffAgents: config.codexHandoff.agents,
     port: config.server.port,
     host: config.server.host,
     authMode: config.server.authMode,
@@ -1590,6 +1606,7 @@ function summarizeConfig(config: RuntimeConfig): BridgeConfigSummary {
     relayEnabled: config.relay.enabled,
     relayAuthMode: config.relay.enabled ? config.relay.authMode : undefined,
     relayBaseUrl: config.relay.relayBaseUrl,
+    relayProxyUrl: config.relay.proxyUrl,
     relayConnectorId: config.relay.connectorId
   };
 }
@@ -1991,12 +2008,39 @@ function canResolveInheritedRelayAdminCredential(
   return false;
 }
 
-async function prepareRelayConnector(options: BridgeStartOptions, realStateDir: string): Promise<RelayStartupPlan> {
+function planRelayAuthorization(
+  local: RelayConnectorState, remote: Record<string, unknown>, adminToken: string, verifyLegacyPairing = false, proxyUrl?: string
+): RelayStartupPlan {
+  if (remote.supportsPlannedAuthModeChange !== true) {
+    throw new Error("Upgrade the Relay Worker before changing connector authorization.");
+  }
+  const connector = { ...local, authGeneration: randomUUID() };
+  return {
+    connector,
+    commit: async () => {
+      const updated = await callRelayAdmin(local.relayBaseUrl, adminToken, "PATCH",
+        `/admin/connectors/${encodeURIComponent(local.connectorId)}`, {
+          authMode: connector.authMode,
+          expectedAuthGeneration: remote.authGeneration ?? null,
+          nextAuthGeneration: connector.authGeneration,
+          ...(verifyLegacyPairing ? { expectedPairingSecret: local.pairingSecret } : {})
+        }, proxyUrl);
+      if (updated.authMode !== connector.authMode || updated.authGeneration !== connector.authGeneration) {
+        throw new Error("Relay returned unexpected credentials after changing connector authorization.");
+      }
+      return RelayConnectorStateSchema.parse({ ...connector, pairingSecret: updated.pairingSecret, rotatedAt: updated.rotatedAt ?? undefined });
+    }
+  };
+}
+
+async function prepareRelayConnector(options: BridgeStartOptions, realStateDir: string, capabilities: RelayCapability[]): Promise<RelayStartupPlan> {
   const rawRelayBaseUrl = options.relayBaseUrl;
   if (!rawRelayBaseUrl) {
     throw new Error("--relay-base-url is required with --tunnel worker-relay");
   }
   const target = normalizeRelayBaseUrl(rawRelayBaseUrl);
+  const savedRuntime = options.baseConfig ?? await readRuntimeConfigIfExists(options.projectRoot ?? process.cwd(), realStateDir);
+  const proxyUrl = resolveConfiguredRelayProxyUrl(options.relayProxyUrl, savedRuntime?.relay.proxyUrl);
   const pairingSecretEnv = options.relayPairingSecretEnv ?? DEFAULT_RELAY_PAIRING_SECRET_ENV;
   const adminTokenEnv = options.relayAdminTokenEnv ?? DEFAULT_RELAY_ADMIN_TOKEN_ENV;
   const relayStatePath = path.join(realStateDir, "relay-state.json");
@@ -2011,7 +2055,16 @@ async function prepareRelayConnector(options: BridgeStartOptions, realStateDir: 
     existing.relayBaseUrl.replace(/\/+$/, "") === target.normalizedUrl &&
     (!wantConnectorId || wantConnectorId === existing.connectorId)
   ) {
+    // A pre-upgrade managed config is evidence only for its own connector and generation.
+    const authorized = existing.authorizedCapabilities ?? (desiredAuthMode === "oauth"
+      ? historicalCapabilities(savedRuntime, existing)
+      : []);
+    const expanded = desiredAuthMode === "oauth" && addsRelayCapabilities(authorized, capabilities);
+    const local = { ...existing, relayBaseUrl: target.normalizedUrl, pairingSecretEnv, adminTokenEnv,
+      authorizedCapabilities: desiredAuthMode === "oauth" ? capabilities : undefined };
+    const capabilitiesChanged = local.authorizedCapabilities?.join() !== existing.authorizedCapabilities?.join();
     const needsAuthSync =
+      expanded ||
       existing.authMode !== desiredAuthMode ||
       (desiredAuthMode === "oauth" && !existing.authGeneration);
     const hasExplicitAdminToken = Boolean(options.relayAdminToken?.trim());
@@ -2021,7 +2074,8 @@ async function prepareRelayConnector(options: BridgeStartOptions, realStateDir: 
       canResolveInheritedRelayAdminCredential(target, options, adminTokenEnv);
 
     if (!shouldCheckRemote) {
-      return { connector: { ...existing, relayBaseUrl: target.normalizedUrl, pairingSecretEnv, adminTokenEnv } };
+      if (capabilitiesChanged) await writePrivateFileAtomic(realStateDir, "relay-state.json", JSON.stringify(local, null, 2));
+      return { connector: local };
     }
 
     const adminToken = resolveRelayAdminCredential(target, options, adminTokenEnv);
@@ -2029,95 +2083,54 @@ async function prepareRelayConnector(options: BridgeStartOptions, realStateDir: 
       target.normalizedUrl,
       adminToken,
       "GET",
-      `/admin/connectors/${encodeURIComponent(existing.connectorId)}`
+      `/admin/connectors/${encodeURIComponent(existing.connectorId)}`,
+      undefined,
+      proxyUrl
     );
 
     if (remoteStatus.provisioned === false) {
       // Connector was deleted remotely (e.g. from Relay Console); re-provision below.
     } else {
-      const remoteAuthMode: RelayAuthMode = remoteStatus.authMode === "oauth" ? "oauth" : "bearer";
+      const remoteAuthMode = RelayAuthModeSchema.parse(remoteStatus.authMode);
       const remoteAuthGeneration =
-        typeof remoteStatus.authGeneration === "string" ? remoteStatus.authGeneration : existing.authGeneration;
+        typeof remoteStatus.authGeneration === "string" ? remoteStatus.authGeneration : undefined;
       const remoteRotatedAt = typeof remoteStatus.rotatedAt === "string" ? remoteStatus.rotatedAt : undefined;
       const remoteCreatedAt =
         typeof remoteStatus.createdAt === "string" ? remoteStatus.createdAt : existing.createdAt;
 
-      if (remoteAuthMode !== desiredAuthMode) {
-        if (remoteStatus.supportsPlannedAuthModeChange !== true) {
-          throw new Error("Upgrade the Relay Worker before switching connector authentication mode.");
-        }
-        const connector: RelayConnectorState = {
-          ...existing,
-          relayBaseUrl: target.normalizedUrl,
-          pairingSecretEnv,
-          adminTokenEnv,
-          authMode: desiredAuthMode,
-          authGeneration: randomUUID(),
-          createdAt: remoteCreatedAt
-        };
-        return {
-          connector,
-          commit: async () => {
-            const updated = await callRelayAdmin(
-              target.normalizedUrl,
-              adminToken,
-              "PATCH",
-              `/admin/connectors/${encodeURIComponent(existing.connectorId)}`,
-              {
-                authMode: desiredAuthMode,
-                expectedAuthGeneration: remoteStatus.authGeneration ?? null,
-                nextAuthGeneration: connector.authGeneration
-              }
-            );
-            if (updated.authMode !== connector.authMode || updated.authGeneration !== connector.authGeneration ||
-              typeof updated.pairingSecret !== "string" || !updated.pairingSecret) {
-              throw new Error("Relay returned unexpected credentials after changing authentication mode.");
-            }
-            return {
-              ...connector,
-              pairingSecret: updated.pairingSecret,
-              rotatedAt: typeof updated.rotatedAt === "string" ? updated.rotatedAt : undefined
-            };
-          }
-        };
+      if (remoteAuthMode !== desiredAuthMode || expanded || (desiredAuthMode === "oauth" && !existing.authGeneration)) {
+        return planRelayAuthorization({ ...local, authMode: desiredAuthMode, createdAt: remoteCreatedAt }, remoteStatus, adminToken, false, proxyUrl);
       }
 
+      assertRelayAuth(remoteStatus, desiredAuthMode);
+      if (desiredAuthMode === "oauth" && existing.authMode === "oauth" && remoteAuthGeneration !== existing.authGeneration) {
+        throw new Error("Relay status does not match the locally pinned authGeneration.");
+      }
       if (remoteRotatedAt && remoteRotatedAt !== existing.rotatedAt) {
         // Pairing secret was rotated or mode-toggled remotely; rotate to re-establish synced credentials.
         const rotated = await callRelayAdmin(
           target.normalizedUrl,
           adminToken,
           "POST",
-          `/admin/connectors/${encodeURIComponent(existing.connectorId)}/rotate`
+          `/admin/connectors/${encodeURIComponent(existing.connectorId)}/rotate`,
+          undefined,
+          proxyUrl
         );
-        const synced: RelayConnectorState = {
-          ...existing,
-          relayBaseUrl: target.normalizedUrl,
-          pairingSecret: String(rotated.pairingSecret ?? ""),
-          pairingSecretEnv,
-          adminTokenEnv,
-          authMode: rotated.authMode === "oauth" ? "oauth" : remoteAuthMode,
-          authGeneration:
-            typeof rotated.authGeneration === "string" ? rotated.authGeneration : remoteAuthGeneration,
-          createdAt: remoteCreatedAt,
-          rotatedAt: typeof rotated.rotatedAt === "string" ? rotated.rotatedAt : remoteRotatedAt
-        };
+        const synced = rotatedCredentials({ ...local, authMode: desiredAuthMode, authGeneration: remoteAuthGeneration,
+          rotatedAt: remoteRotatedAt, createdAt: remoteCreatedAt }, rotated);
         await writePrivateFileAtomic(realStateDir, "relay-state.json", JSON.stringify(synced, null, 2));
         return { connector: synced };
       }
 
       const synced: RelayConnectorState = {
-        ...existing,
-        relayBaseUrl: target.normalizedUrl,
-        pairingSecretEnv,
-        adminTokenEnv,
+        ...local,
         authMode: remoteAuthMode,
         authGeneration: remoteAuthGeneration,
         createdAt: remoteCreatedAt,
         rotatedAt: remoteRotatedAt ?? existing.rotatedAt
       };
       if (
-        synced.authMode !== existing.authMode ||
+        capabilitiesChanged || synced.authMode !== existing.authMode ||
         synced.authGeneration !== existing.authGeneration ||
         synced.createdAt !== existing.createdAt ||
         synced.rotatedAt !== existing.rotatedAt
@@ -2139,11 +2152,12 @@ async function prepareRelayConnector(options: BridgeStartOptions, realStateDir: 
     if (legacy?.connectorId === wantConnectorId && legacy.relayBaseUrl.replace(/\/+$/, "") === target.normalizedUrl) {
       // Confirm the connector with the approved Worker. Persist the old secret
       // only after the new runner has proved it can authenticate with that Worker.
-      const remote = await callRelayAdmin(target.normalizedUrl, adminToken, "GET", `/admin/connectors/${encodeURIComponent(wantConnectorId)}`);
+      const remote = await callRelayAdmin(target.normalizedUrl, adminToken, "GET", `/admin/connectors/${encodeURIComponent(wantConnectorId)}`, undefined, proxyUrl);
       if (remote.provisioned === true) {
         if (remote.runnerAttached === true) {
           throw new Error("The legacy Relay connector still has an attached runner. Stop that runner before reconnecting.");
         }
+        assertRelayAuth(remote, desiredAuthMode);
         const connector = RelayConnectorStateSchema.parse({
           connectorId: wantConnectorId,
           relayBaseUrl: target.normalizedUrl,
@@ -2152,11 +2166,14 @@ async function prepareRelayConnector(options: BridgeStartOptions, realStateDir: 
           adminTokenEnv,
           authMode: remote.authMode,
           authGeneration: remote.authGeneration ?? undefined,
+          authorizedCapabilities: desiredAuthMode === "oauth" ? capabilities : undefined,
           createdAt: remote.createdAt ?? undefined,
           rotatedAt: remote.rotatedAt ?? undefined
         });
-        if (connector.authMode !== desiredAuthMode || (connector.authMode === "oauth" && !connector.authGeneration)) {
-          throw new Error("Use the existing Relay authentication mode for the first launch, then change it in Studio.");
+        if (desiredAuthMode === "oauth" && addsRelayCapabilities(["read"], capabilities)) {
+          // Workspace-local capability history is untrusted. The Worker verifies the
+          // old pairing secret before issuing new credentials for the expanded profile.
+          return planRelayAuthorization(connector, remote, adminToken, true, proxyUrl);
         }
         return { connector, persistAfterAttach: true };
       }
@@ -2174,18 +2191,21 @@ async function prepareRelayConnector(options: BridgeStartOptions, realStateDir: 
     adminToken,
     "POST",
     `/admin/connectors/${encodeURIComponent(connectorId)}`,
-    provisionBody
+    provisionBody,
+    proxyUrl
   );
-  const relayState: RelayConnectorState = {
+  assertRelayAuth(provisioned, desiredAuthMode);
+  const relayState = RelayConnectorStateSchema.parse({
     connectorId,
     relayBaseUrl: target.normalizedUrl,
-    pairingSecret: String(provisioned.pairingSecret ?? ""),
+    pairingSecret: provisioned.pairingSecret,
     pairingSecretEnv,
     adminTokenEnv,
-    authMode: provisioned.authMode === "oauth" ? "oauth" : desiredAuthMode,
+    authMode: desiredAuthMode,
+    authorizedCapabilities: desiredAuthMode === "oauth" ? capabilities : undefined,
     authGeneration: typeof provisioned.authGeneration === "string" ? provisioned.authGeneration : undefined,
     createdAt: typeof provisioned.createdAt === "string" ? provisioned.createdAt : undefined
-  };
+  });
   await writePrivateFileAtomic(realStateDir, "relay-state.json", JSON.stringify(relayState, null, 2));
   return { connector: relayState };
 }
@@ -2228,17 +2248,21 @@ async function resolveRelayAdminContextForProject(
     | "projectRoot"
     | "stateDir"
     | "relayBaseUrl"
+    | "relayProxyUrl"
     | "relayConnectorId"
     | "relayAdminToken"
     | "relayAdminTokenEnv"
     | "trustedRelayBaseUrls"
     | "allowInheritedRelayAdminToken"
   >
-): Promise<{ connectorId: string; relayBaseUrl: string; adminToken: string }> {
+): Promise<{ connectorId: string; relayBaseUrl: string; adminToken: string; proxyUrl?: string }> {
   const { projectRoot, stateDir } = resolveStatePaths(options);
   const safeStateDir = await resolveExistingSafeStateDir(projectRoot, stateDir);
   const savedRelay = safeStateDir
     ? await readRelayStateIfExists(path.join(safeStateDir, "relay-state.json"))
+    : undefined;
+  const savedRuntime = safeStateDir
+    ? await readRuntimeConfigIfExists(projectRoot, safeStateDir)
     : undefined;
   const rawBaseUrl = options.relayBaseUrl?.trim() || savedRelay?.relayBaseUrl;
   if (!rawBaseUrl) {
@@ -2261,7 +2285,8 @@ async function resolveRelayAdminContextForProject(
   }
   const adminTokenEnv = options.relayAdminTokenEnv ?? savedRelay?.adminTokenEnv ?? DEFAULT_RELAY_ADMIN_TOKEN_ENV;
   const adminToken = resolveRelayAdminCredential(target, options, adminTokenEnv);
-  return { connectorId, relayBaseUrl: target.normalizedUrl, adminToken };
+  const proxyUrl = resolveConfiguredRelayProxyUrl(options.relayProxyUrl, savedRuntime?.relay.proxyUrl);
+  return { connectorId, relayBaseUrl: target.normalizedUrl, adminToken, proxyUrl };
 }
 
 function toIsoTimestamp(value: unknown, fallback?: string): string {
@@ -2280,6 +2305,7 @@ export async function getRelayConnectorOAuthStatus(
     | "projectRoot"
     | "stateDir"
     | "relayBaseUrl"
+    | "relayProxyUrl"
     | "relayConnectorId"
     | "relayAdminToken"
     | "relayAdminTokenEnv"
@@ -2287,12 +2313,14 @@ export async function getRelayConnectorOAuthStatus(
     | "allowInheritedRelayAdminToken"
   >
 ): Promise<RelayOAuthStatus> {
-  const { connectorId, relayBaseUrl, adminToken } = await resolveRelayAdminContextForProject(options);
+  const { connectorId, relayBaseUrl, adminToken, proxyUrl } = await resolveRelayAdminContextForProject(options);
   const data = await callRelayAdmin(
     relayBaseUrl,
     adminToken,
     "GET",
-    `/admin/connectors/${encodeURIComponent(connectorId)}/oauth`
+    `/admin/connectors/${encodeURIComponent(connectorId)}/oauth`,
+    undefined,
+    proxyUrl
   );
   const rawStatic =
     data.staticClient && typeof data.staticClient === "object"
@@ -2329,6 +2357,7 @@ export async function createRelayStaticOAuthClient(
     | "projectRoot"
     | "stateDir"
     | "relayBaseUrl"
+    | "relayProxyUrl"
     | "relayConnectorId"
     | "relayAdminToken"
     | "relayAdminTokenEnv"
@@ -2336,7 +2365,7 @@ export async function createRelayStaticOAuthClient(
     | "allowInheritedRelayAdminToken"
   > & { clientName?: string; allowVertexRedirect?: boolean }
 ): Promise<RelayStaticOAuthClientCreated> {
-  const { connectorId, relayBaseUrl, adminToken } = await resolveRelayAdminContextForProject(options);
+  const { connectorId, relayBaseUrl, adminToken, proxyUrl } = await resolveRelayAdminContextForProject(options);
   const body: Record<string, unknown> = {};
   if (options.clientName?.trim()) body.clientName = options.clientName.trim();
   if (options.allowVertexRedirect) body.allowVertexRedirect = true;
@@ -2345,7 +2374,8 @@ export async function createRelayStaticOAuthClient(
     adminToken,
     "POST",
     `/admin/connectors/${encodeURIComponent(connectorId)}/oauth-client`,
-    body
+    body,
+    proxyUrl
   );
   return {
     connectorId,
@@ -2363,6 +2393,7 @@ export async function deleteRelayStaticOAuthClient(
     | "projectRoot"
     | "stateDir"
     | "relayBaseUrl"
+    | "relayProxyUrl"
     | "relayConnectorId"
     | "relayAdminToken"
     | "relayAdminTokenEnv"
@@ -2370,12 +2401,14 @@ export async function deleteRelayStaticOAuthClient(
     | "allowInheritedRelayAdminToken"
   >
 ): Promise<void> {
-  const { connectorId, relayBaseUrl, adminToken } = await resolveRelayAdminContextForProject(options);
+  const { connectorId, relayBaseUrl, adminToken, proxyUrl } = await resolveRelayAdminContextForProject(options);
   await callRelayAdmin(
     relayBaseUrl,
     adminToken,
     "DELETE",
-    `/admin/connectors/${encodeURIComponent(connectorId)}/oauth-client`
+    `/admin/connectors/${encodeURIComponent(connectorId)}/oauth-client`,
+    undefined,
+    proxyUrl
   );
 }
 
@@ -2385,6 +2418,7 @@ export async function revokeRelayOAuthGrant(
     | "projectRoot"
     | "stateDir"
     | "relayBaseUrl"
+    | "relayProxyUrl"
     | "relayConnectorId"
     | "relayAdminToken"
     | "relayAdminTokenEnv"
@@ -2392,11 +2426,11 @@ export async function revokeRelayOAuthGrant(
     | "allowInheritedRelayAdminToken"
   > & { grantId?: string }
 ): Promise<void> {
-  const { connectorId, relayBaseUrl, adminToken } = await resolveRelayAdminContextForProject(options);
+  const { connectorId, relayBaseUrl, adminToken, proxyUrl } = await resolveRelayAdminContextForProject(options);
   const suffix = options.grantId?.trim()
     ? `/admin/connectors/${encodeURIComponent(connectorId)}/oauth-grants/${encodeURIComponent(options.grantId.trim())}`
     : `/admin/connectors/${encodeURIComponent(connectorId)}/oauth-grants`;
-  await callRelayAdmin(relayBaseUrl, adminToken, "DELETE", suffix);
+  await callRelayAdmin(relayBaseUrl, adminToken, "DELETE", suffix, undefined, proxyUrl);
 }
 
 async function rotateRelayPairingSecret(
@@ -2412,28 +2446,18 @@ async function rotateRelayPairingSecret(
   const target = normalizeRelayBaseUrl(relayState.relayBaseUrl);
   const adminTokenEnv = options.relayAdminTokenEnv ?? relayState.adminTokenEnv ?? DEFAULT_RELAY_ADMIN_TOKEN_ENV;
   const adminToken = resolveRelayAdminCredential(target, options, adminTokenEnv);
+  const savedRuntime = options.baseConfig ?? await readRuntimeConfigIfExists(options.projectRoot ?? process.cwd(), realStateDir);
+  const proxyUrl = resolveConfiguredRelayProxyUrl(options.relayProxyUrl, savedRuntime?.relay.proxyUrl);
 
   const rotated = await callRelayAdmin(
     target.normalizedUrl,
     adminToken,
     "POST",
-    `/admin/connectors/${encodeURIComponent(relayState.connectorId)}/rotate`
+    `/admin/connectors/${encodeURIComponent(relayState.connectorId)}/rotate`,
+    undefined,
+    proxyUrl
   );
-  const updated: RelayConnectorState = {
-    ...relayState,
-    relayBaseUrl: target.normalizedUrl,
-    adminTokenEnv,
-    pairingSecret: String(rotated.pairingSecret ?? ""),
-    authMode:
-      rotated.authMode === "oauth"
-        ? "oauth"
-        : rotated.authMode === "bearer"
-          ? "bearer"
-          : relayState.authMode,
-    authGeneration:
-      typeof rotated.authGeneration === "string" ? rotated.authGeneration : relayState.authGeneration,
-    rotatedAt: typeof rotated.rotatedAt === "string" ? rotated.rotatedAt : undefined
-  };
+  const updated = rotatedCredentials(relayState, rotated);
   await writePrivateFileAtomic(realStateDir, "relay-state.json", JSON.stringify(updated, null, 2));
   return updated;
 }
@@ -2443,7 +2467,8 @@ async function callRelayAdmin(
   adminToken: string,
   method: string,
   pathSuffix: string,
-  body?: Record<string, unknown>
+  body?: Record<string, unknown>,
+  proxyUrl?: string
 ): Promise<Record<string, unknown>> {
   const { origin } = normalizeRelayBaseUrl(relayBaseUrl);
   if (!pathSuffix.startsWith("/admin/")) {
@@ -2462,7 +2487,7 @@ async function callRelayAdmin(
         ...(body ? { "Content-Type": "application/json" } : {})
       },
       body: body ? JSON.stringify(body) : undefined
-    });
+    }, proxyEnvOverride(proxyUrl));
     text = (await readBoundedResponseBytes(response, 256 * 1024)).toString("utf8");
   } catch (error) {
     throw new Error(`Relay admin request failed (${method} ${pathSuffix}): ${formatNetworkError(error)}`);
@@ -2663,7 +2688,8 @@ function matchesConfigFlag(commandLine: string, candidatePath: string): boolean 
     let index = commandLine.indexOf(prefix);
     while (index !== -1) {
       const afterChar = commandLine[index + prefix.length];
-      if (afterChar === undefined || /\s/.test(afterChar)) {
+      if (afterChar === undefined || /\s/.test(afterChar) ||
+        (process.platform === "win32" && afterChar === '"' && (index > 0 && commandLine[index - 1] === '"'))) {
         return true;
       }
       index = commandLine.indexOf(prefix, index + 1);

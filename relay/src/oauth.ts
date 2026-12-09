@@ -46,12 +46,17 @@ export function resolveCanonicalOrigin(request: Request, env: { RELAY_PUBLIC_ORI
   const configured = env.RELAY_PUBLIC_ORIGIN;
   if (configured === undefined) return origin;
 
+  const canonical = parseRelayOrigin(configured);
+  if (origin !== canonical) throw new OAuthError(421, "invalid_request", "Unexpected relay origin.");
+  return canonical;
+}
+
+export function parseRelayOrigin(configured: string): string {
   const url = URL.parse(configured);
   if (!url || !/^https?:\/\/[^/?#@\\\s]+\/?$/i.test(configured) ||
       (url.protocol === "http:" && !/^http:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?\/?$/i.test(configured))) {
     throw new OAuthError(500, "server_error", "Invalid relay public origin configuration.");
   }
-  if (origin !== url.origin) throw new OAuthError(421, "invalid_request", "Unexpected relay origin.");
   return url.origin;
 }
 

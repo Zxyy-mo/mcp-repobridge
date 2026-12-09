@@ -1,11 +1,14 @@
 {
   "name": "mcp-repobridge",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "license": "Apache-2.0",
   "type": "module",
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "build:studio": "npm run build --prefix studio",
+    "build:all": "npm run build && npm run build:studio",
+    "up": "node -- scripts/start_studio.mjs",
+    "relay:deploy": "node -- scripts/deploy_relay.mjs",
     "test": "vitest run",
     "test:e2e": "RUN_E2E=1 vitest run test/e2e.docker.test.ts",
     "lint": "tsc --noEmit -p tsconfig.json",
@@ -18,7 +21,9 @@
     "relay-runner": "node dist/cli/relayRunner.js"
   },
   "dependencies": {
+    "@agentclientprotocol/sdk": "2.12.1",
     "@modelcontextprotocol/sdk": "1.32.2",
+    "koffi": "3.4.0",
     "micromatch": "4.0.8",
     "ws": "8.23.1",
     "zod": "4.6.7"

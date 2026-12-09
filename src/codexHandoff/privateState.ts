@@ -3,6 +3,7 @@ import { constants } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { PolicyError } from "../policy/errors.js";
 import { ensureSafeDirectory, isSafeRegularFilePath, openRegularFile, readBoundedFile } from "../utils/safeFile.js";
 
@@ -23,6 +24,7 @@ export async function ensurePrivateHandoffDirectory(workspace: string, directory
     }
   }
   await ensureSafeDirectory(directory, { privateOwner: true });
+  if (process.platform === "win32") return; // Verified against the token SID and NTFS DACL.
   const uid = process.getuid?.();
   const stat = await fs.lstat(directory);
   if (!stat.isDirectory() || stat.uid !== uid || (stat.mode & 0o077) !== 0) {
@@ -64,9 +66,26 @@ export async function writePrivateStateFile(filePath: string, content: string): 
     if (!isSafeRegularFilePath(filePath, fileOptions)) {
       throw new PolicyError("Codex handoff state destination is not a regular file");
     }
-    await fs.rename(temporary, filePath);
+    await renameWithWindowsRetry(temporary, filePath);
   } catch (error) {
     await fs.unlink(temporary).catch(() => undefined);
     throw error;
+  }
+}
+
+const TRANSIENT_WINDOWS_RENAME_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
+
+export async function renameWithWindowsRetry(source: string, destination: string, maxAttempts = 6): Promise<void> {
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      await fs.rename(source, destination);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (process.platform !== "win32" || !code || !TRANSIENT_WINDOWS_RENAME_CODES.has(code) || attempt >= maxAttempts) {
+        throw error;
+      }
+      await delay(20 * attempt);
+    }
   }
 }

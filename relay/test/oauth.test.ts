@@ -762,6 +762,26 @@ describe("OAuth token and grant lifecycle", () => {
     expect((await register(id)).client_id).toBeTruthy();
   });
 
+  it("invalidates access and refresh grants only after a matching planned OAuth generation change", async () => {
+    const id = uid();
+    const original = await provision(id, "oauth");
+    const client = await register(id);
+    const tokens = await exchange(id, client, await approve(id, client));
+    const check = () => call(mcpPath(id), { method: "HEAD", headers: { Authorization: `Bearer ${tokens.access_token}` } });
+    const next = crypto.randomUUID();
+    const renew = (expected: string) => admin(adminPath(id), "PATCH", { authMode: "oauth", expectedAuthGeneration: expected, nextAuthGeneration: next });
+    expect((await renew("stale")).status).toBe(409);
+    expect((await admin(adminPath(id), "PATCH", { authMode: "oauth", expectedAuthGeneration: original.authGeneration,
+      nextAuthGeneration: next, expectedPairingSecret: "stale-legacy-secret" })).status).toBe(403);
+    expect((await check()).status).toBe(204);
+    expect(await (await renew(original.authGeneration)).json()).toMatchObject({ authMode: "oauth", authGeneration: next });
+    expect((await check()).status).toBe(401);
+    expect((await refresh(id, client, tokens.refresh_token)).status).toBe(400);
+    expect(await (await admin(adminPath(id) + "/oauth")).json()).toMatchObject({ grants: [] });
+    const renewed = await exchange(id, client, await approve(id, client));
+    expect((await call(mcpPath(id), { method: "HEAD", headers: { Authorization: `Bearer ${renewed.access_token}` } })).status).toBe(204);
+  });
+
   it("confirms active grants for deferred publication without a runner", async () => {
     const id = uid();
     await provision(id, "oauth");

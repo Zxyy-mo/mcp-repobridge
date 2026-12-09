@@ -4,7 +4,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
-import { SafetyModeSchema } from "../config/config.js";
+import { AgentPathsSchema, SafetyModeSchema, type AgentPaths } from "../config/config.js";
 import {
   DEFAULT_MCP_PORT,
   type ClientPreset,
@@ -13,6 +13,7 @@ import {
   type TunnelMode,
   writePrivateFileAtomic
 } from "../control/bridgeController.js";
+import { normalizeRelayProxyUrl } from "../net/envProxy.js";
 import { CLIENT_PRESET_SETTINGS } from "../control/clientPresetSettings.js";
 
 const ClientPresetSchema = z.enum([
@@ -34,9 +35,11 @@ const StudioProjectRecordSchema = z.object({
   port: z.number().int().min(1).max(65535),
   clientPreset: ClientPresetSchema.default("gemini-superassistant"),
   safetyMode: SafetyModeSchema.default("read-only-strict"),
+  handoffAgents: AgentPathsSchema.optional(),
   tunnel: TunnelModeSchema.default("none"),
   publicBaseUrl: z.string().optional(),
   relayBaseUrl: z.string().optional(),
+  relayProxyUrl: z.string().optional(),
   relayConnectorId: z.string().optional(),
   relayAuthMode: RelayAuthModeSchema.optional(),
   toolProfile: z.enum(["full", "compact"]).default("compact"),
@@ -67,9 +70,11 @@ export type AddStudioProjectInput = {
   port?: number;
   clientPreset?: ClientPreset;
   safetyMode?: SafetyMode;
+  handoffAgents?: AgentPaths;
   tunnel?: TunnelMode;
   publicBaseUrl?: string;
   relayBaseUrl?: string;
+  relayProxyUrl?: string;
   relayConnectorId?: string;
   relayAuthMode?: RelayAuthMode;
   toolProfile?: "full" | "compact";
@@ -137,18 +142,24 @@ export class StudioProjectRegistry {
     return realDir;
   }
 
-  private async readUnlocked(): Promise<StudioProjectRecord[]> {
+  private async readFileStateUnlocked(): Promise<{ initialized: boolean; projects: StudioProjectRecord[] }> {
     const stat = await fs.lstat(this.registryPath).catch(() => undefined);
     if (!stat || stat.isSymbolicLink() || !stat.isFile()) {
-      return [];
+      return { initialized: false, projects: [] };
     }
     try {
       const raw = JSON.parse(await fs.readFile(this.registryPath, "utf8")) as unknown;
       const parsed = StudioRegistryFileSchema.safeParse(raw);
-      return parsed.success ? parsed.data.projects : [];
+      return parsed.success
+        ? { initialized: true, projects: parsed.data.projects }
+        : { initialized: false, projects: [] };
     } catch {
-      return [];
+      return { initialized: false, projects: [] };
     }
+  }
+
+  private async readUnlocked(): Promise<StudioProjectRecord[]> {
+    return (await this.readFileStateUnlocked()).projects;
   }
 
   private async writeUnlocked(projects: StudioProjectRecord[]): Promise<void> {
@@ -159,8 +170,8 @@ export class StudioProjectRegistry {
 
   async listOrSeed(defaultProjectRoot: string, studioPort: number): Promise<StudioProjectRecord[]> {
     return this.runExclusive(async () => {
-      const existing = await this.readUnlocked();
-      if (existing.length > 0) return existing;
+      const { initialized, projects } = await this.readFileStateUnlocked();
+      if (initialized) return projects;
 
       const resolved = path.resolve(defaultProjectRoot);
       const stat = await fs.stat(resolved).catch(() => undefined);
@@ -235,9 +246,11 @@ export class StudioProjectRegistry {
         port: requestedPort,
         clientPreset: preset,
         safetyMode: input.safetyMode ?? "read-only-strict",
+        handoffAgents: input.handoffAgents,
         tunnel,
         publicBaseUrl: input.publicBaseUrl?.trim() || undefined,
         relayBaseUrl: input.relayBaseUrl?.trim() || undefined,
+        relayProxyUrl: input.relayProxyUrl?.trim() ? normalizeRelayProxyUrl(input.relayProxyUrl) : undefined,
         relayConnectorId: input.relayConnectorId?.trim() || undefined,
         relayAuthMode,
         toolProfile: input.toolProfile ?? settings.toolProfile,
@@ -283,6 +296,12 @@ export class StudioProjectRegistry {
           definedPatch.publicBaseUrl !== undefined ? definedPatch.publicBaseUrl.trim() || undefined : current.publicBaseUrl,
         relayBaseUrl:
           definedPatch.relayBaseUrl !== undefined ? definedPatch.relayBaseUrl.trim() || undefined : current.relayBaseUrl,
+        relayProxyUrl:
+          definedPatch.relayProxyUrl !== undefined
+            ? definedPatch.relayProxyUrl.trim()
+              ? normalizeRelayProxyUrl(definedPatch.relayProxyUrl)
+              : undefined
+            : current.relayProxyUrl,
         relayConnectorId:
           definedPatch.relayConnectorId !== undefined
             ? definedPatch.relayConnectorId.trim() || undefined
@@ -321,9 +340,13 @@ export class StudioProjectRegistry {
           ...(input.port !== undefined && input.port !== studioPort ? { port: input.port } : {}),
           ...(input.clientPreset ? { clientPreset: input.clientPreset } : {}),
           ...(input.safetyMode ? { safetyMode: input.safetyMode } : {}),
+          ...(input.handoffAgents !== undefined ? { handoffAgents: input.handoffAgents } : {}),
           ...(input.tunnel ? { tunnel: input.tunnel } : {}),
           ...(input.publicBaseUrl !== undefined ? { publicBaseUrl: input.publicBaseUrl.trim() || undefined } : {}),
           ...(input.relayBaseUrl !== undefined ? { relayBaseUrl: input.relayBaseUrl.trim() || undefined } : {}),
+          ...(input.relayProxyUrl !== undefined
+            ? { relayProxyUrl: input.relayProxyUrl.trim() ? normalizeRelayProxyUrl(input.relayProxyUrl) : undefined }
+            : {}),
           ...(input.relayConnectorId !== undefined ? { relayConnectorId: input.relayConnectorId.trim() || undefined } : {}),
           ...(input.relayAuthMode !== undefined ? { relayAuthMode: input.relayAuthMode } : {}),
           ...(input.toolProfile ? { toolProfile: input.toolProfile } : {}),
@@ -354,9 +377,11 @@ export class StudioProjectRegistry {
         port,
         clientPreset: preset,
         safetyMode: input.safetyMode ?? "read-only-strict",
+        handoffAgents: input.handoffAgents,
         tunnel: input.tunnel ?? "none",
         publicBaseUrl: input.publicBaseUrl?.trim() || undefined,
         relayBaseUrl: input.relayBaseUrl?.trim() || undefined,
+        relayProxyUrl: input.relayProxyUrl?.trim() ? normalizeRelayProxyUrl(input.relayProxyUrl) : undefined,
         relayConnectorId: input.relayConnectorId?.trim() || undefined,
         relayAuthMode: input.relayAuthMode,
         toolProfile: input.toolProfile ?? settings.toolProfile,

@@ -1,6 +1,8 @@
 import * as React from "react";
 import {
+  BellRing,
   FolderPlus,
+  Inbox,
   KeyRound,
   Play,
   RefreshCw,
@@ -8,6 +10,7 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Square,
+  Trash2,
   X
 } from "lucide-react";
 import {
@@ -42,15 +45,17 @@ import {
 } from "@/lib/presets";
 import { useColorScheme } from "@/lib/theme";
 import { cn } from "@/lib/utils";
+import { useApprovalAlerts, useHandoff } from "@/lib/handoff";
 import { AddProjectWizardModal } from "@/components/AddProjectWizardModal";
+import { ApprovalCenter, kindMeta, providerLabel } from "@/components/ApprovalCenter";
 import { AuditTab } from "@/components/AuditTab";
 import { ConfigTab, type ConfigFormValues } from "@/components/ConfigTab";
 import { ConnectTab } from "@/components/ConnectTab";
 import { MultiExportModal } from "@/components/MultiExportModal";
 import { ProjectSidebar } from "@/components/ProjectSidebar";
-import { Alert, Button, StatusDot } from "@/components/ui";
+import { Alert, Badge, Button, ModalDialog, PanelErrorBoundary, StatusDot } from "@/components/ui";
 
-type WorkspaceTab = "connect" | "config" | "audit";
+type WorkspaceTab = "connect" | "approvals" | "config" | "audit";
 
 type NoticeVariant = "success" | "destructive" | "warning" | "info";
 type Notice = { variant: NoticeVariant; text: string };
@@ -61,6 +66,7 @@ const MAX_VISIBLE_TOASTS = 3;
 
 const WORKSPACE_TABS: ReadonlyArray<{ id: WorkspaceTab; label: string; icon: React.ReactNode }> = [
   { id: "connect", label: "快速接入", icon: <Rocket className="size-3.5" aria-hidden="true" /> },
+  { id: "approvals", label: "任务审批", icon: <Inbox className="size-3.5" aria-hidden="true" /> },
   { id: "config", label: "模式配置", icon: <SlidersHorizontal className="size-3.5" aria-hidden="true" /> },
   { id: "audit", label: "安全审计", icon: <ShieldCheck className="size-3.5" aria-hidden="true" /> }
 ];
@@ -72,6 +78,7 @@ function formFromProject(project: StudioProject, trustedRelayBaseUrl?: string): 
     project.relayAuthMode ?? (preset === "gemini-devmode" ? "oauth" : "bearer");
   return {
     name: project.name,
+    handoffAgents: project.handoffAgents ?? {},
     clientPreset: preset,
     safetyMode: project.safetyMode,
     tunnel: project.tunnel,
@@ -83,6 +90,7 @@ function formFromProject(project: StudioProject, trustedRelayBaseUrl?: string): 
     }),
     publicBaseUrl: project.publicBaseUrl ?? "",
     relayBaseUrl: initialRelay,
+    relayProxyUrl: project.relayProxyUrl ?? "",
     relayConnectorId: project.relayConnectorId ?? "",
     relayAuthMode: defaultRelayAuthMode,
     relayAdminToken: "",
@@ -110,6 +118,8 @@ export function StudioDashboard({
   const [activeTab, setActiveTab] = React.useState<WorkspaceTab>("connect");
   const [addWizardOpen, setAddWizardOpen] = React.useState(false);
   const [multiExportOpen, setMultiExportOpen] = React.useState(false);
+  const [projectToRemove, setProjectToRemove] = React.useState<StudioProject | null>(null);
+  const [removingProject, setRemovingProject] = React.useState(false);
 
   const [inspection, setInspection] = React.useState<EnvironmentInspection | null>(null);
   const [status, setStatus] = React.useState<BridgeStatusSnapshot | null>(null);
@@ -139,6 +149,7 @@ export function StudioDashboard({
   const toastTimersRef = React.useRef(new Map<number, number>());
   const tabRefs = React.useRef<Record<WorkspaceTab, HTMLButtonElement | null>>({
     connect: null,
+    approvals: null,
     config: null,
     audit: null
   });
@@ -152,6 +163,27 @@ export function StudioDashboard({
     selectedProject && loadedProjectId === selectedProject.id && formValues !== null
   );
   const auditDisabled = (status?.safetyMode ?? selectedProject?.safetyMode) === "read-only-strict";
+  const handoffConfigured = (status?.safetyMode ?? selectedProject?.safetyMode) === "sandbox-plus-handoff";
+  const handoff = useHandoff(
+    selectedProject?.id ?? null,
+    Boolean(isProjectReady && status?.running && status?.safetyMode === "sandbox-plus-handoff")
+  );
+  const pendingApprovals = React.useMemo(
+    () => (handoff.state?.tasks ?? []).filter((task) => task.permission),
+    [handoff.state]
+  );
+  const approvalNotifications = useApprovalAlerts(
+    React.useMemo(
+      () =>
+        pendingApprovals.map((task) => ({
+          key: task.permission!.id,
+          projectId: selectedProjectId ?? "",
+          body: providerLabel(task.providerId) + " 等待批准" + kindMeta(task.permission!.kind).label
+        })),
+      [pendingApprovals, selectedProjectId]
+    ),
+    (id) => { setSelectedProjectId(id); setActiveTab("approvals"); }
+  );
 
   const dismissToast = React.useCallback((id: number) => {
     const timer = toastTimersRef.current.get(id);
@@ -258,8 +290,10 @@ export function StudioDashboard({
           if (cfg) {
             baseForm = {
               ...baseForm,
+              handoffAgents: cfg.handoffAgents ?? project.handoffAgents ?? {},
               ...presetSettingsToForm(cfg),
               port: String(cfg.port),
+              relayProxyUrl: cfg.relayProxyUrl ?? project.relayProxyUrl ?? "",
               clientPreset: inspected.inspection.status.clientPreset ?? baseForm.clientPreset,
               allowedOriginsText: cfg.allowedOrigins.join(", ")
             };
@@ -377,6 +411,52 @@ export function StudioDashboard({
     return () => window.clearInterval(timer);
   }, [liveAuditPolling, activeTab, isProjectReady, auditDisabled, refreshAuditOnly]);
 
+  // The header, sidebar and tabs must describe the same service. Re-check every few
+  // seconds and whenever the window regains focus, so a restart made elsewhere (CLI,
+  // another Studio, a crash) never leaves a stale "stopped" or "running" label behind.
+  const statusRef = React.useRef(status);
+  statusRef.current = status;
+  const revealRef = React.useRef(revealSecrets);
+  revealRef.current = revealSecrets;
+  React.useEffect(() => {
+    if (!selectedProjectId || !isProjectReady || busyAction) return;
+    let active = true;
+    let checking = false;
+    const sync = async () => {
+      if (checking || document.visibilityState !== "visible") return;
+      checking = true;
+      try {
+        const res = await listProjectsApi();
+        if (!active) return;
+        setProjects(res.projects);
+        const fresh = res.projects.find((item) => item.id === selectedProjectId);
+        const current = statusRef.current;
+        if (
+          fresh &&
+          (Boolean(fresh.status.running) !== Boolean(current?.running) ||
+            fresh.status.runtimePid !== current?.runtimePid ||
+            Boolean(fresh.status.relayAttached) !== Boolean(current?.relayAttached))
+        ) {
+          void loadProjectContext(fresh, revealRef.current, false);
+        }
+      } catch (error) {
+        if (error instanceof StudioApiError && error.status === 401) onSignedOut();
+      } finally {
+        checking = false;
+      }
+    };
+    const timer = window.setInterval(() => void sync(), 5000);
+    const onFocus = () => void sync();
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onFocus);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onFocus);
+    };
+  }, [selectedProjectId, isProjectReady, busyAction, loadProjectContext, onSignedOut]);
+
   const auditTotal = auditStats?.total ?? auditEntries.length;
   const deniedCount = React.useMemo(
     () => auditStats?.denied ?? auditEntries.filter((entry) => entry.action !== "allow").length,
@@ -490,10 +570,12 @@ export function StudioDashboard({
         projectRoot: targetProject.projectRoot,
         clientPreset: submittedForm.clientPreset,
         safetyMode: submittedForm.safetyMode,
+        handoffAgents: submittedForm.handoffAgents,
         tunnel: submittedForm.tunnel,
         port: parsedPort,
         publicBaseUrl: submittedForm.tunnel === "external" ? submittedForm.publicBaseUrl.trim() : undefined,
         relayBaseUrl: submittedForm.tunnel === "worker-relay" ? submittedForm.relayBaseUrl.trim() : undefined,
+        relayProxyUrl: submittedForm.tunnel === "worker-relay" ? submittedForm.relayProxyUrl.trim() : undefined,
         relayConnectorId:
           submittedForm.tunnel === "worker-relay" ? submittedForm.relayConnectorId.trim() || undefined : undefined,
         relayAuthMode: submittedForm.tunnel === "worker-relay" ? submittedForm.relayAuthMode : undefined,
@@ -522,6 +604,7 @@ export function StudioDashboard({
         ...submittedForm,
         ...(cfg ? presetSettingsToForm(cfg) : {}),
         port: String(cfg?.port ?? parsedPort),
+        relayProxyUrl: cfg?.relayProxyUrl ?? (submittedForm.tunnel === "worker-relay" ? submittedForm.relayProxyUrl.trim() : ""),
         allowedOriginsText: (cfg?.allowedOrigins ?? origins).join(", "),
         relayAdminToken: ""
       };
@@ -595,6 +678,7 @@ export function StudioDashboard({
     try {
       const result = await rotateBridgeApi(targetProject.projectRoot, {
         relayBaseUrl: formValues.relayBaseUrl.trim() || undefined,
+        relayProxyUrl: formValues.relayProxyUrl.trim() || undefined,
         relayAdminToken: formValues.relayAdminToken.trim() || undefined,
         approveRelayBaseUrl: formValues.relayUrlApproved
       });
@@ -641,17 +725,23 @@ export function StudioDashboard({
     }
   }
 
-  async function handleRemoveProject(project: StudioProject) {
-    const confirmed = window.confirm(
-      `确定从 Studio 工作台移除「${project.name}」吗？\n\n这只会停止该项目的桥接服务并从侧边栏移除记录，绝不会删除你硬盘里的任何项目代码。`
-    );
-    if (!confirmed) return;
+  function handleRemoveProject(project: StudioProject) {
+    setProjectToRemove(project);
+  }
+
+  async function confirmRemoveProject() {
+    if (!projectToRemove || removingProject) return;
+    const target = projectToRemove;
+    setRemovingProject(true);
     try {
-      await removeProjectApi(project.id, true);
-      pushNotice("info", `已从工作台移除项目「${project.name}」。`);
+      await removeProjectApi(target.id, true);
+      setProjectToRemove(null);
+      pushNotice("info", `已从工作台移除项目「${target.name}」。`);
       await refreshProjects();
     } catch (error) {
       pushNotice("destructive", error instanceof Error ? error.message : "移除项目失败");
+    } finally {
+      setRemovingProject(false);
     }
   }
 
@@ -690,12 +780,14 @@ export function StudioDashboard({
     <div className="studio-app-shell relative min-h-dvh bg-background text-foreground lg:grid lg:h-dvh lg:min-h-0 lg:grid-cols-[256px_minmax(0,1fr)] lg:grid-rows-[minmax(0,1fr)] lg:overflow-hidden">
       <ProjectSidebar
         projects={projects}
+        pendingCounts={approvalNotifications.pendingCounts ?? (selectedProjectId ? { [selectedProjectId]: pendingApprovals.length } : {})}
         selectedId={selectedProjectId}
         studioPort={session.studioPort}
         version={session.version}
         resolvedTheme={resolvedTheme}
         onSelect={(id) => {
           setSelectedProjectId(id);
+          if (approvalNotifications.pendingCounts?.[id]) setActiveTab("approvals");
         }}
         onOpenAddWizard={() => setAddWizardOpen(true)}
         onOpenMultiExport={() => setMultiExportOpen(true)}
@@ -912,6 +1004,12 @@ export function StudioDashboard({
                     >
                       {tab.icon}
                       <span>{tab.label}</span>
+                      {tab.id === "approvals" && pendingApprovals.length > 0 && (
+                        <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-status-danger px-1 font-mono text-[10px] font-semibold tabular-nums text-white">
+                          {pendingApprovals.length}
+                          <span className="sr-only">项等待审批</span>
+                        </span>
+                      )}
                       {tab.id === "audit" && (
                         <>
                           <span className="font-mono text-[11px] tabular-nums text-muted-foreground">{auditTotal}</span>
@@ -933,6 +1031,18 @@ export function StudioDashboard({
               <Alert variant="warning" role="status" className="shrink-0 rounded-none border-x-0 border-t-0 px-5 py-2">
                 检测到升级前启动的服务。请先点击「停止服务」，再用当前配置启动。
                 {formValues.tunnel === "worker-relay" && "保留原 Connector ID，并提供 Relay 管理员 Token，即可验证并复用原配对。"}
+              </Alert>
+            )}
+
+            {pendingApprovals.length > 0 && activeTab !== "approvals" && (
+              <Alert variant="warning" role="status" className="flex shrink-0 items-center gap-3 rounded-none border-x-0 border-t-0 px-5 py-2">
+                <BellRing className="size-3.5 shrink-0" aria-hidden="true" />
+                <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+                  {providerLabel(pendingApprovals[0].providerId)} 正在等待你的审批：
+                  {kindMeta(pendingApprovals[0].permission!.kind).label} · {pendingApprovals[0].permission!.title}
+                  {pendingApprovals.length > 1 && "（共 " + pendingApprovals.length + " 项）"}
+                </span>
+                <Button size="xs" onClick={() => focusTab("approvals")}>去审批</Button>
               </Alert>
             )}
 
@@ -972,7 +1082,9 @@ export function StudioDashboard({
                         : "scroll-area lg:min-h-0 lg:flex-1 lg:overflow-y-auto [scrollbar-gutter:stable]"
                   }
                 >
-                  {selected && tab.id === "connect" && !isLegacyBridge && (
+                  {selected && (
+                  <PanelErrorBoundary resetKey={selectedProject.id + ":" + tab.id}>
+                  {tab.id === "connect" && !isLegacyBridge && (
                     <div className="px-5 py-6 lg:px-8 lg:py-8">
                       <ConnectTab
                         project={selectedProject}
@@ -982,6 +1094,7 @@ export function StudioDashboard({
                         busyAction={busyAction}
                         exportedInfo={exportedInfo}
                         relayBaseUrl={formValues.relayBaseUrl}
+                        relayProxyUrl={formValues.relayProxyUrl}
                         relayConnectorId={formValues.relayConnectorId}
                         relayUrlApproved={formValues.relayUrlApproved}
                         onStart={() => void executeStart(isRunning)}
@@ -990,6 +1103,16 @@ export function StudioDashboard({
                         onGoConfig={() => focusTab("config")}
                       />
                     </div>
+                  )}
+
+                  {selected && tab.id === "approvals" && (
+                    <ApprovalCenter
+                      handoff={handoff}
+                      configured={handoffConfigured}
+                      running={isRunning}
+                      notifications={approvalNotifications}
+                      onGoConfig={() => focusTab("config")}
+                    />
                   )}
 
                   {selected && tab.id === "config" && (
@@ -1001,6 +1124,7 @@ export function StudioDashboard({
                       inspecting={inspecting}
                       busyAction={busyAction}
                       dirty={isFormDirty}
+                      nativePickerSupported={nativePickerSupported}
                       onChange={handleFormPatch}
                       onPresetChange={handlePresetChange}
                       onInspect={() => void loadProjectContext(selectedProject, revealSecrets, false)}
@@ -1008,6 +1132,8 @@ export function StudioDashboard({
                         event.preventDefault();
                         void executeStart(isRunning);
                       }}
+                      onOpenApprovals={() => focusTab("approvals")}
+                      onRemoveProject={() => handleRemoveProject(selectedProject)}
                     />
                   )}
 
@@ -1027,6 +1153,8 @@ export function StudioDashboard({
                       />
                     )
                   )}
+                  </PanelErrorBoundary>
+                  )}
                 </div>
               );
             })}
@@ -1041,6 +1169,7 @@ export function StudioDashboard({
         open={addWizardOpen}
         suggestedPort={suggestedNextPort}
         nativePickerSupported={nativePickerSupported}
+        platform={session.platform}
         trustedRelayBaseUrl={session.trustedRelayBaseUrl}
         onClose={() => setAddWizardOpen(false)}
         onCreated={(created, autoStarted) => {
@@ -1060,6 +1189,62 @@ export function StudioDashboard({
         projects={projects}
         onClose={() => setMultiExportOpen(false)}
       />
+
+      <ModalDialog
+        open={projectToRemove !== null}
+        onClose={() => {
+          if (!removingProject) setProjectToRemove(null);
+        }}
+        preventDismiss={removingProject}
+        maxWidthClass="max-w-md"
+        title={projectToRemove ? `移除项目「${projectToRemove.name}」` : "移除项目"}
+        description="仅停止该项目的本地桥接服务并从工作台列表中移除，绝不会删除你硬盘里的任何项目代码。"
+        footer={
+          <>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={removingProject}
+              onClick={() => setProjectToRemove(null)}
+            >
+              取消
+            </Button>
+            <Button
+              variant="destructive"
+              size="sm"
+              disabled={removingProject}
+              onClick={() => void confirmRemoveProject()}
+            >
+              <Trash2 className="size-3.5" aria-hidden="true" />
+              {removingProject ? "正在移除..." : "确认移除"}
+            </Button>
+          </>
+        }
+      >
+        {projectToRemove && (
+          <div className="space-y-3 text-xs">
+            <div className="space-y-2 rounded-md border border-border bg-secondary/40 p-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-muted-foreground">当前状态</span>
+                <Badge variant={projectToRemove.status.running ? "warning" : "outline"}>
+                  {projectToRemove.status.running ? "运行中 · 将自动停止服务" : "已停止"}
+                </Badge>
+              </div>
+              <div className="space-y-1">
+                <div className="text-muted-foreground">本地目录（不会被删除）</div>
+                <div className="break-all rounded bg-background px-2 py-1 font-mono text-[11px] text-foreground">
+                  {projectToRemove.projectRoot}
+                </div>
+              </div>
+            </div>
+            {projectToRemove.tunnel === "worker-relay" && projectToRemove.relayConnectorId && (
+              <p className="leading-relaxed text-muted-foreground">
+                提示：此项目已绑定 Worker Relay 连接器（<code className="font-mono">{projectToRemove.relayConnectorId}</code>）。从本机移除会立即断开本机转发；如需彻底清理云端记录，可按需在 Relay 撤销该连接器。
+              </p>
+            )}
+          </div>
+        )}
+      </ModalDialog>
     </div>
   );
 }

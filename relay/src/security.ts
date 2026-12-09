@@ -43,6 +43,19 @@ export function adminPassword(env: { RELAY_ADMIN_PASSWORD?: string; RELAY_ADMIN_
   return env.RELAY_ADMIN_PASSWORD ?? env.RELAY_ADMIN_TOKEN;
 }
 
+export async function adminResponse(handle: () => Promise<Response>): Promise<Response> {
+  let response: Response;
+  try {
+    response = await handle();
+  } catch {
+    console.error("Relay admin operation failed.");
+    response = Response.json({ error: "Relay admin operation failed." }, { status: 500 });
+  }
+  const result = new Response(response.body, response);
+  result.headers.set("Cache-Control", "no-store");
+  return result;
+}
+
 export function generatePairingSecret(): string {
   return bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32)));
 }

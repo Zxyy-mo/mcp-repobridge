@@ -29,6 +29,7 @@ import {
   type RunningStudioServer
 } from "../src/studio/studioServer.js";
 import { presetFormPatch } from "../studio/src/lib/presets.js";
+import { privateFixture } from "./helpers.js";
 
 let studio: RunningStudioServer | undefined;
 const tempDirs: string[] = [];
@@ -36,8 +37,8 @@ const activeBridgeRoots: string[] = [];
 
 beforeAll(() => {
   // Always compile current src/ once so spawned dist/index.js reflects source under test.
-  const tscBin = path.join(REPO_ROOT, "node_modules", ".bin", process.platform === "win32" ? "tsc.cmd" : "tsc");
-  execFileSync(tscBin, ["-p", "tsconfig.json"], { cwd: REPO_ROOT, stdio: "inherit" });
+  const tscBin = path.join(REPO_ROOT, "node_modules", "typescript", "bin", "tsc");
+  execFileSync(process.execPath, [tscBin, "-p", "tsconfig.json"], { cwd: REPO_ROOT, stdio: "inherit" });
 });
 
 afterEach(async () => {
@@ -388,7 +389,7 @@ describe("Local Setup Studio server & security boundaries", () => {
     expect(stopResp.status).toBe(200);
     const stoppedJson = (await stopResp.json()) as { status: { running: boolean } };
     expect(stoppedJson.status.running).toBe(false);
-  });
+  }, 25_000);
 
   it("can stop a legacy workspace-local runtime after a Studio upgrade without adopting its config", async () => {
     const projectDir = await makeTempDir("studio legacy project ");
@@ -1330,15 +1331,12 @@ describe("Local Setup Studio server & security boundaries", () => {
           return;
         }
         const nextMode = parsedBody?.authMode === "oauth" ? "oauth" : "bearer";
-        const modeChanged = nextMode !== currentAuthMode;
         currentAuthMode = nextMode;
-        if (modeChanged) {
-          currentPairingSecret = "pairing-secret-rotated-on-mode-switch";
-          currentAuthGeneration = parsedBody.nextAuthGeneration;
-          currentRotatedAt = "2026-12-03T00:10:00.000Z";
-          staticClientCreated = false;
-          activeGrants = [];
-        }
+        currentPairingSecret = "pairing-secret-rotated-on-mode-switch";
+        currentAuthGeneration = parsedBody.nextAuthGeneration;
+        currentRotatedAt = new Date().toISOString();
+        staticClientCreated = false;
+        activeGrants = [];
         res.writeHead(200, { "content-type": "application/json" });
         res.end(
           JSON.stringify({
@@ -1346,7 +1344,7 @@ describe("Local Setup Studio server & security boundaries", () => {
             authGeneration: currentAuthGeneration,
             createdAt: "2026-12-03T00:00:00.000Z",
             rotatedAt: currentRotatedAt,
-            ...(modeChanged ? { pairingSecret: currentPairingSecret } : {})
+            pairingSecret: currentPairingSecret
           })
         );
         return;
@@ -1602,6 +1600,38 @@ describe("Local Setup Studio server & security boundaries", () => {
       expect(JSON.parse(await fs.readFile(paths.relayStatePath, "utf8"))).toMatchObject(JSON.parse(savedPairing));
       expect(adminRequests.slice(beforeRecovery).map(({ method }) => method)).toEqual(["GET", "GET"]);
 
+      const publish = async (changes: Parameters<typeof restartBridge>[0], capabilities: string[], renew: boolean) => {
+        const before = currentAuthGeneration;
+        const writes = adminRequests.length;
+        await restartBridge({ projectRoot: projectDir, relayBaseUrl: fakeRelayUrl, tunnel: "worker-relay",
+          relayAuthMode: "oauth", trustedRelayBaseUrls: [fakeRelayUrl], relayAdminToken: "test-relay-admin-secret",
+          restartIfRunning: true, port: bridgePort, ...changes });
+        expect(adminRequests.slice(writes).filter(call => call.method === "PATCH")).toHaveLength(renew ? 1 : 0);
+        expect(currentAuthGeneration !== before).toBe(renew);
+        expect(JSON.parse(await fs.readFile(paths.relayStatePath, "utf8"))).toMatchObject({
+          authGeneration: currentAuthGeneration, authorizedCapabilities: capabilities
+        });
+        const runtime = JSON.parse(await fs.readFile(paths.configPath, "utf8"));
+        expect(runtime.server.relayJwt.expectedAuthGeneration).toBe(currentAuthGeneration);
+      };
+      const sandbox = ["read", "sandbox-exec"];
+      const handoff = [...sandbox, "handoff"];
+      await publish({ safetyMode: "read-only-sandbox" }, sandbox, true);
+      await publish({ safetyMode: "sandbox-plus-handoff", handoffAgents: { agy: process.execPath } }, handoff, true);
+      // Trusted pre-upgrade state has no capability field. Migrate from the pinned runtime config.
+      const oldState = JSON.parse(await fs.readFile(paths.relayStatePath, "utf8"));
+      delete oldState.authorizedCapabilities;
+      await writePrivateFileAtomic(paths.stateDir, "relay-state.json", JSON.stringify(oldState));
+      await publish({ safetyMode: "sandbox-plus-handoff", handoffAgents: { claude: process.execPath, codex: process.execPath },
+        timeoutMs: 12000 }, handoff, false);
+      await publish({ safetyMode: "read-only-strict" }, ["read"], false);
+      await publish({ safetyMode: "sandbox-plus-handoff" }, handoff, true);
+      await publish({ safetyMode: "sandbox-plus-handoff", extensions: true }, [...handoff, "extensions"], true);
+      await publish({ safetyMode: "sandbox-plus-handoff", extensions: true, hostMcp: true }, [...handoff, "extensions", "host-mcp"], true);
+      if (process.platform === "darwin" || process.platform === "linux") {
+        await publish({ safetyMode: "workspace-direct-edit" }, [...sandbox, "direct-edit"], true);
+      }
+
       // Switching OAuth -> Bearer via Studio restart persists the rotated pairingSecret & new authGeneration (P1-2)
       const switchResp = await fetch(`${studio.url}/api/bridge/start`, {
         method: "POST",
@@ -1631,10 +1661,11 @@ describe("Local Setup Studio server & security boundaries", () => {
 
       await stopBridge({ projectRoot: projectDir }).catch(() => undefined);
     } finally {
+      await stopBridge({ projectRoot: projectDir }).catch(() => undefined);
       fakeWss.close();
       await new Promise<void>((resolve) => fakeRelayServer.close(() => resolve()));
     }
-  });
+  }, 90_000);
 
   it("enforces origin-only relay base URLs (P2-1) and fails fast when a stale pairing secret is rejected with 401 (P2-3)", async () => {
     expect(normalizeRelayBaseUrl("https://relay.example.com/")).toEqual({
@@ -1691,6 +1722,7 @@ describe("Local Setup Studio server & security boundaries", () => {
           relayBaseUrl: rejectingUrl,
           relayConnectorId: "stale-conn",
           relayAuthMode: "oauth",
+          safetyMode: "read-only-strict",
           allowInheritedRelayAdminToken: false
         })
       ).rejects.toThrow(/rejected by Worker \(HTTP 401\)/i);
@@ -1705,7 +1737,7 @@ describe("Local Setup Studio server & security boundaries", () => {
 });
 
 async function makeTempDir(prefix: string): Promise<string> {
-  const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), prefix)));
+  const dir = await fs.realpath(await privateFixture(prefix));
   tempDirs.push(dir);
   return dir;
 }

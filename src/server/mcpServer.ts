@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
-import { enforceSafetyMode, type RuntimeConfig } from "../config/config.js";
-import { proxyAwareFetch } from "../net/envProxy.js";
+import { AgentIdSchema, enforceSafetyMode, type RuntimeConfig } from "../config/config.js";
+import { proxyAwareFetch, proxyEnvOverride } from "../net/envProxy.js";
 import { StructuredToolError } from "../policy/errors.js";
 import { resolveAuditLogPath } from "../audit/auditLog.js";
 import { secretEquals } from "../utils/secretEquals.js";
@@ -123,8 +123,14 @@ export function registeredToolNamesForConfig(input: RuntimeConfig): string[] {
     ...(config.safetyMode === "workspace-direct-edit" ? ["workspace_edit"] : []),
     ...(config.extensions.enabled ? EXTENSION_TOOL_NAMES : []),
     ...(config.extensions.enabled && config.extensions.hostMcpEnabled ? HOST_MCP_TOOL_NAMES : []),
-    ...(config.codexHandoff.enabled ? CODEX_HANDOFF_TOOL_NAMES : [])
+    ...(config.codexHandoff.enabled ? CODEX_HANDOFF_TOOL_NAMES : []),
+    ...(managedAgents(config).length ? ["agent_task_create"] : [])
   ];
+}
+
+function managedAgents(config: RuntimeConfig) {
+  return config.safetyMode === "sandbox-plus-handoff" && config.codexHandoff.enabled
+    ? AgentIdSchema.options.filter(id => config.codexHandoff.agents?.[id]) : [];
 }
 
 const commandPublicationCheck = new AsyncLocalStorage<(() => Promise<void>) | undefined>();
@@ -158,7 +164,7 @@ export function createRegisteredMcpServer(config: RuntimeConfig, edits?: Workspa
   const server = new McpServer(
     {
       name: "mcp-repobridge",
-      version: "0.3.0"
+      version: "0.4.0"
     },
     {
       instructions: [
@@ -182,9 +188,12 @@ export async function startHttpMcpServer(input: RuntimeConfig): Promise<RunningH
   if (!trustedToken) {
     throw new Error(`Missing bearer token environment variable: ${config.server.authTokenEnv}`);
   }
+  const relayFetch: typeof fetch = config.relay.proxyUrl
+    ? (input, init) => proxyAwareFetch(input, init, proxyEnvOverride(config.relay.proxyUrl))
+    : proxyAwareFetch;
   const relayJwtVerifier =
     config.server.authMode === "relay-jwt" && config.server.relayJwt
-      ? createRelayJwtVerifier(config.server.relayJwt)
+      ? createRelayJwtVerifier(config.server.relayJwt, { fetchFn: relayFetch })
       : undefined;
   const edits = config.safetyMode === "workspace-direct-edit" ? new WorkspaceEditService(config.workspace.root, config.workspace.directEditIdentity) : undefined;
   await edits?.recover();
@@ -320,9 +329,9 @@ export async function startHttpMcpServer(input: RuntimeConfig): Promise<RunningH
           if (error) reject(error);
           else resolve();
         });
-        // The write service is already closed. Lingering HTTP requests should
-        // not hold the old runtime open during a permission change.
-        if (edits) httpServer.closeAllConnections();
+        // All MCP sessions and any write service are already closed. Lingering HTTP
+        // keep-alive connections should not hold the runtime open during shutdown.
+        httpServer.closeAllConnections();
       });
     }
   };
@@ -698,19 +707,31 @@ export function registerSecureTools(server: McpServer, input: RuntimeConfig, pro
   ));
 
   if (config.codexHandoff.enabled) {
+    const providers = managedAgents(config);
+    const taskInput = {
+      title: z.string().min(1).max(300), prompt: z.string().min(1),
+      acceptanceCriteria: z.array(z.string().min(1)).max(20).optional(),
+      relevantFiles: z.array(z.string().min(1)).max(50).optional(),
+      priority: z.enum(["low", "normal", "high"]).optional(),
+      idempotencyKey: z.string().min(1).max(200).optional()
+    };
+    if (providers.length) server.registerTool("agent_task_create", {
+      title: "Queue local agent task",
+      description: `Queue a task for a Studio-managed local agent (${providers.join(", ")}) with local approval in Studio. Prefer this tool over codex_task_create. Follow it with codex_task_status, codex_task_tail and codex_task_cancel.`,
+      inputSchema: { ...taskInput, providerId: z.enum(providers) },
+      annotations: { readOnlyHint: false, openWorldHint: true }
+    }, async input => invokeTool("agent_task_create", () => codexTaskCreateTool(config, input)));
+    const codexCreateDescription = providers.includes("codex")
+      ? "Queue a task for Codex. Automatically routes to the Studio-managed codex worker (with Studio approval); use agent_task_create to choose among configured local agents."
+      : providers.length > 0
+        ? `Queue a task for the legacy manual CLI codex-worker (requires running npm run codex-worker manually). Studio-managed agents (${providers.join(", ")}) do NOT claim tasks from this tool; use agent_task_create instead.`
+        : "Queue a structured task for a local Codex worker to execute outside this MCP request.";
     server.registerTool(
       "codex_task_create",
       {
         title: "Create Codex task",
-        description: "Queue a structured task for a local Codex worker to execute outside this MCP request.",
-        inputSchema: {
-          title: z.string().min(1).max(300),
-          prompt: z.string().min(1),
-          acceptanceCriteria: z.array(z.string().min(1)).max(20).optional(),
-          relevantFiles: z.array(z.string().min(1)).max(50).optional(),
-          priority: z.enum(["low", "normal", "high"]).optional(),
-          idempotencyKey: z.string().min(1).max(200).optional()
-        },
+        description: codexCreateDescription,
+        inputSchema: taskInput,
         annotations: {
           readOnlyHint: false,
           destructiveHint: false,
@@ -914,12 +935,12 @@ async function authenticateHttpRequest(
     ok: true,
     grantId: verified.claims.gid,
     confirmPublication: config.safetyMode === "workspace-direct-edit" && relayJwt
-      ? () => confirmRelayPublication(relayJwt.expectedAudience, bearerToken, verified.claims.exp)
+      ? () => confirmRelayPublication(relayJwt.expectedAudience, bearerToken, verified.claims.exp, config.relay.proxyUrl)
       : undefined
   };
 }
 
-async function confirmRelayPublication(audience: string, token: string, expiresAt: number): Promise<void> {
+async function confirmRelayPublication(audience: string, token: string, expiresAt: number, proxyUrl?: string): Promise<void> {
   const url = new URL(audience);
   if (url.protocol === "https:" && Date.now() < expiresAt * 1000) {
     const confirmed = await proxyAwareFetch(url, {
@@ -927,7 +948,7 @@ async function confirmRelayPublication(audience: string, token: string, expiresA
       headers: { Authorization: `Bearer ${token}` },
       redirect: "manual",
       signal: AbortSignal.timeout(5000)
-    }).then((response) => response.status === 204 && response.headers.get("X-RepoBridge-Grant-Active") === "1",
+    }, proxyEnvOverride(proxyUrl)).then((response) => response.status === 204 && response.headers.get("X-RepoBridge-Grant-Active") === "1",
       () => false);
     if (confirmed && Date.now() < expiresAt * 1000) return;
   }

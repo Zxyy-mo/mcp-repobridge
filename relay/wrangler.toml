@@ -25,12 +25,12 @@ new_sqlite_classes = ["RelayConnector"]
 tag = "v2"
 new_sqlite_classes = ["ConnectorRegistry"]
 
-# Send reserved paths to the Worker even if they match a built asset.
+# Gate every asset and SPA fallback on the admin origin and console switch.
 [assets]
 directory = "./console/dist"
 binding = "ASSETS"
 not_found_handling = "single-page-application"
-run_worker_first = ["/.well-known", "/.well-known/*", "/oauth", "/oauth/*", "/mcp", "/mcp/*", "/relay", "/relay/*", "/admin", "/admin/*", "/healthz", "/healthz/*"]
+run_worker_first = true
 
 # Use separate values for scripted admin calls and browser login/OAuth approval:
 # wrangler secret put RELAY_ADMIN_TOKEN
@@ -47,6 +47,8 @@ run_worker_first = ["/.well-known", "/.well-known/*", "/oauth", "/oauth/*", "/mc
 #
 # Optional OAuth settings:
 # RELAY_PUBLIC_ORIGIN = "https://relay.example.com"
+# RELAY_ADMIN_ORIGIN = "https://admin.example.com"  # defaults to RELAY_PUBLIC_ORIGIN
+# RELAY_DISABLE_CONSOLE = "true"  # "true" or "1" disables assets and cookie login. Admin Bearer API stays available.
 # RELAY_OAUTH_ALLOW_LOOPBACK_REDIRECTS = "false"
 # RELAY_OAUTH_ALLOW_VERTEX_REDIRECT = "false"
 # RELAY_OAUTH_ALLOWED_ORIGINS = ""      # Additional comma-separated origins

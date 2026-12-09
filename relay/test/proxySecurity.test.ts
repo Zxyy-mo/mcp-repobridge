@@ -18,7 +18,7 @@ async function waitFor(predicate: () => boolean, timeoutMs = 3000): Promise<void
 }
 
 async function attachRunner(connectorId: string) {
-  const provisioned = await SELF.fetch(`http://relay.test/admin/connectors/${connectorId}`, {
+  const provisioned = await SELF.fetch(`https://relay.test/admin/connectors/${connectorId}`, {
     method: "POST",
     headers: { Authorization: ADMIN }
   });

@@ -7,7 +7,7 @@ import type { RuntimeConfig } from "../config/config.js";
 import { auditToolCall } from "../audit/auditLog.js";
 import { ensurePrivateHandoffDirectory, isInside } from "../codexHandoff/privateState.js";
 import { StructuredToolError } from "../policy/errors.js";
-import { SECRET_DIRECTORY_NAMES, SECRET_FILE_NAMES } from "../policy/pathPolicy.js";
+import { SECRET_DIRECTORY_NAMES, SECRET_ENV_FILE_NAMES, SECRET_FILE_NAMES } from "../policy/pathPolicy.js";
 import { projectServiceStatePath } from "../utils/serviceState.js";
 
 const editPath = z.string().min(1).max(1024);
@@ -159,7 +159,7 @@ export class WorkspaceEditService {
     });
     const operation = this.invoke<T>({
       ...input, root: this.root, state: this.state, identity: this.identity, ownerPid: process.pid,
-      blockedDirs: [...SECRET_DIRECTORY_NAMES, ".git"], blockedFiles: [...SECRET_FILE_NAMES]
+      blockedDirs: [...SECRET_DIRECTORY_NAMES, ".git"], blockedFiles: [...SECRET_FILE_NAMES], envFileNames: SECRET_ENV_FILE_NAMES
     });
     this.active.add(operation);
     try {

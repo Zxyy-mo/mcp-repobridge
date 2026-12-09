@@ -83,11 +83,20 @@ npm run lint --prefix console
 
 ## Deploy
 
+From the repository root, run the guided one-click deployer (installs `relay/` + `console/` deps, checks/runs `wrangler login`, deploys first, configures distinct `RELAY_ADMIN_TOKEN` and `RELAY_ADMIN_PASSWORD`, and optionally saves `RELAY_BASE_URL`/`RELAY_ADMIN_TOKEN` into private `~/.mcp-repobridge/studio.env`):
+
+```bash
+npm run relay:deploy
+# Optional flags: --check-only, --proxy http://127.0.0.1:7890, --disable-console, --no-secrets, --rotate-secrets
+```
+
+Or deploy manually from `relay/`:
+
 ```bash
 npx wrangler login
-npx wrangler secret put RELAY_ADMIN_TOKEN
-npx wrangler secret put RELAY_ADMIN_PASSWORD
-npm run deploy
+npm run deploy                                # first deploy creates the Worker and prints its URL
+npx wrangler secret put RELAY_ADMIN_TOKEN     # Worker-wide Bearer token for Studio / CLI pairing
+npx wrangler secret put RELAY_ADMIN_PASSWORD  # distinct Worker-wide password for browser OAuth consent & console
 ```
 
 `npm run deploy` builds the console, then runs `wrangler deploy`, which
@@ -97,10 +106,17 @@ prints the Worker's public URL
 not change the URL or invalidate provisioned connectors (their state lives in
 Durable Object storage, not in the deployed code).
 
-Use `RELAY_ADMIN_TOKEN` for scripted Bearer authentication and a different
-value for `RELAY_ADMIN_PASSWORD`, which authenticates browser console sign-in
-and OAuth consent. Existing deployments with only `RELAY_ADMIN_TOKEN` can
-continue to use it in the browser until `RELAY_ADMIN_PASSWORD` is set.
+Both `RELAY_ADMIN_TOKEN` and `RELAY_ADMIN_PASSWORD` are **Worker-wide** (shared
+by all projects/connectors on this Worker), while each connector receives its
+own isolated `pairingSecret` and OAuth grants:
+- Use `RELAY_ADMIN_TOKEN` for scripted Bearer authentication (Studio first-time
+  pairing, CLI `start`/`rotate`).
+- Use a different value for `RELAY_ADMIN_PASSWORD`, which authenticates human
+  browser flows (Gemini OAuth consent screen and admin console login). Once
+  `RELAY_ADMIN_PASSWORD` is set, browser flows accept only it; existing
+  deployments with only `RELAY_ADMIN_TOKEN` fall back to it for compatibility.
+- Set `RELAY_DISABLE_CONSOLE = "true"` in `wrangler.toml` `[vars]` if you do
+  not need the browser admin UI (Studio pairing and OAuth consent keep working).
 
 ## Layout
 

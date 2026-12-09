@@ -17,7 +17,6 @@ import {
   createConnector,
   listConnectors,
   logout,
-  mcpUrlFor,
   revokeConnector,
   rotateConnector
 } from "@/lib/api";
@@ -95,8 +94,8 @@ export function Dashboard({ onSignedOut }: { onSignedOut: () => void }) {
     }
   }
 
-  async function copyUrl(connectorId: string) {
-    await navigator.clipboard.writeText(mcpUrlFor(connectorId));
+  async function copyUrl(url: string) {
+    await navigator.clipboard.writeText(url);
     push("MCP URL copied to clipboard.");
   }
 
@@ -206,7 +205,7 @@ export function Dashboard({ onSignedOut }: { onSignedOut: () => void }) {
                           >
                             <KeyRound className="h-4 w-4" />
                           </Button>
-                          <Button variant="ghost" size="icon" aria-label="Copy MCP URL" onClick={() => void copyUrl(connector.connectorId)}>
+                          <Button variant="ghost" size="icon" aria-label="Copy MCP URL" onClick={() => void copyUrl(connector.mcpUrl)}>
                             <Copy className="h-4 w-4" />
                           </Button>
                           <Button

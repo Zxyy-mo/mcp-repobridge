@@ -16,7 +16,6 @@ import {
   createStaticOAuthClient,
   deleteStaticOAuthClient,
   getConnectorOAuth,
-  mcpUrlFor,
   revokeOAuthGrants,
   updateConnectorAuthMode
 } from "@/lib/api";
@@ -201,13 +200,13 @@ export function ConnectorOAuthDialog({
                 <div className="space-y-1.5">
                   <Label>Gemini DevMode MCP Server URL</Label>
                   <div className="flex items-center gap-2">
-                    <Input readOnly value={mcpUrlFor(connector.connectorId)} className="font-mono text-xs" />
+                    <Input readOnly value={connector.mcpUrl} className="font-mono text-xs" />
                     <Button
                       type="button"
                       variant="outline"
                       size="icon"
                       aria-label="Copy MCP URL"
-                      onClick={() => void copyText(mcpUrlFor(connector.connectorId), "MCP URL")}
+                      onClick={() => void copyText(connector.mcpUrl, "MCP URL")}
                     >
                       <Copy className="h-4 w-4" />
                     </Button>

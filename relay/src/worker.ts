@@ -36,8 +36,8 @@
 import { RelayConnector, type Env } from "./connector.js";
 import { ConnectorRegistry, type RelayRateLimit } from "./registry.js";
 import { oauthErrorResponse, oauthLimitResponse } from "./connectorOAuth.js";
-import { matchOAuthAdminRoute, matchOAuthRoute, readBoundedText, type ConnectorAuthMode } from "./oauth.js";
-import { adminPassword, generatePairingSecret as generateSessionToken, secretsMatch, sha256Hex } from "./security.js";
+import { matchOAuthAdminRoute, matchOAuthRoute, OAuthError, parseRelayOrigin, readBoundedText, resolveCanonicalOrigin, type ConnectorAuthMode } from "./oauth.js";
+import { adminPassword, adminResponse, generatePairingSecret as generateSessionToken, secretsMatch, sha256Hex } from "./security.js";
 
 export { RelayConnector, ConnectorRegistry };
 export type { Env };
@@ -87,59 +87,100 @@ export default {
       return dispatchToConnector(env, attachMatch[1], request);
     }
 
-    if (url.pathname === "/admin/session") {
-      const reqOrigin = request.headers.get("Origin");
-      if (reqOrigin && reqOrigin !== url.origin) {
-        return jsonResponse(403, { error: "Cross-origin admin session request rejected." });
-      }
-      if (request.method === "POST") return handleLogin(request, env);
-      if (request.method === "DELETE") return handleLogout(request, env);
-      return jsonResponse(405, { error: "Method not allowed." });
-    }
-
-    if (url.pathname.startsWith("/admin/")) {
-      const authKind = await authorizeAdminRequest(request, env);
-      if (authKind instanceof Response) return authKind;
-      if (!authKind) {
-        return jsonResponse(401, { error: "Missing or invalid admin credentials." });
-      }
-      const isMutation = request.method !== "GET" && request.method !== "HEAD";
-      if (authKind === "cookie" && isMutation) {
-        const reqOrigin = request.headers.get("Origin");
-        const consoleHeader = request.headers.get("X-Relay-Console");
-        if (reqOrigin !== url.origin || consoleHeader !== "1") {
-          return jsonResponse(403, { error: "Forbidden cross-origin or missing console CSRF header." });
-        }
-      }
-
-      if (url.pathname === "/admin/connectors" && request.method === "GET") {
-        return handleListConnectors(env);
-      }
-
-      const rotateMatch = url.pathname.match(/^\/admin\/connectors\/([^/]+)\/rotate$/);
-      if (rotateMatch && request.method === "POST") {
-        return dispatchToConnector(env, rotateMatch[1], request);
-      }
-
-      const connectorMatch = url.pathname.match(/^\/admin\/connectors\/([^/]+)$/);
-      if (connectorMatch && ["GET", "POST", "PATCH", "DELETE"].includes(request.method)) {
-        return dispatchToConnector(env, connectorMatch[1], request);
-      }
-
-      const oauthAdmin = matchOAuthAdminRoute(url.pathname, request.method);
-      if (oauthAdmin) return dispatchToConnector(env, oauthAdmin.connectorId, request);
-
-      return jsonResponse(404, { error: "Not found." });
+    if (url.pathname.startsWith("/admin/") || url.pathname === "/admin") {
+      return adminResponse(async () => {
+        if (consoleDisabled(env) && url.pathname === "/admin/session") return jsonResponse(404, { error: "Not found." });
+        return checkAdminOrigin(request, env, url) ?? handleAdmin(request, env, url);
+      });
     }
 
     if (RESERVED_PATH.test(url.pathname)) return jsonResponse(404, { error: "Not found." });
 
-    if (env.ASSETS) {
-      return env.ASSETS.fetch(request);
+    if (env.ASSETS && !consoleDisabled(env)) {
+      const rejection = checkAdminOrigin(request, env, url);
+      if (rejection) return rejection;
+      const asset = await env.ASSETS.fetch(request);
+      const result = new Response(asset.body, asset);
+      // The dialog's scroll lock injects CSS at runtime. Scripts are bundled assets.
+      result.headers.set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'");
+      result.headers.set("X-Frame-Options", "DENY");
+      result.headers.set("X-Content-Type-Options", "nosniff");
+      result.headers.set("Referrer-Policy", "no-referrer");
+      result.headers.set("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+      if (url.protocol === "https:") result.headers.set("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+      else result.headers.delete("Strict-Transport-Security");
+      return result;
     }
     return new Response("Not found", { status: 404 });
   }
 };
+
+function consoleDisabled(env: Env): boolean {
+  return env.RELAY_DISABLE_CONSOLE === "true" || env.RELAY_DISABLE_CONSOLE === "1";
+}
+
+function checkAdminOrigin(request: Request, env: Env, url: URL): Response | undefined {
+  const configured = env.RELAY_ADMIN_ORIGIN ?? env.RELAY_PUBLIC_ORIGIN;
+  if (configured === undefined) return;
+  try {
+    const origin = resolveCanonicalOrigin(request, { RELAY_PUBLIC_ORIGIN: configured });
+    const browserOrigin = request.headers.get("Origin");
+    const host = request.headers.get("Host")?.toLowerCase();
+    const explicitPortHost = `${url.hostname}:${url.port || (url.protocol === "https:" ? "443" : "80")}`;
+    if ((browserOrigin !== null && browserOrigin !== origin) ||
+        (host !== undefined && host !== url.host && host !== explicitPortHost)) {
+      return jsonResponse(403, { error: "Unexpected admin origin." });
+    }
+  } catch (error) {
+    if (error instanceof OAuthError) return jsonResponse(error.status, { error: error.message });
+    throw error;
+  }
+}
+
+async function handleAdmin(request: Request, env: Env, url: URL): Promise<Response> {
+  if (url.pathname === "/admin/session") {
+    const reqOrigin = request.headers.get("Origin");
+    if (reqOrigin && reqOrigin !== url.origin) {
+      return jsonResponse(403, { error: "Cross-origin admin session request rejected." });
+    }
+    if (request.method === "POST") return handleLogin(request, env);
+    if (request.method === "DELETE") return handleLogout(request, env);
+    return jsonResponse(405, { error: "Method not allowed." });
+  }
+
+  const authKind = await authorizeAdminRequest(request, env);
+  if (authKind instanceof Response) return authKind;
+  if (!authKind) {
+    return jsonResponse(401, { error: "Missing or invalid admin credentials." });
+  }
+  const isMutation = request.method !== "GET" && request.method !== "HEAD";
+  if (authKind === "cookie" && isMutation) {
+    const reqOrigin = request.headers.get("Origin");
+    const consoleHeader = request.headers.get("X-Relay-Console");
+    if (reqOrigin !== url.origin || consoleHeader !== "1") {
+      return jsonResponse(403, { error: "Forbidden cross-origin or missing console CSRF header." });
+    }
+  }
+
+  if (url.pathname === "/admin/connectors" && request.method === "GET") {
+    return handleListConnectors(env, env.RELAY_PUBLIC_ORIGIN === undefined ? url.origin : parseRelayOrigin(env.RELAY_PUBLIC_ORIGIN));
+  }
+
+  const rotateMatch = url.pathname.match(/^\/admin\/connectors\/([^/]+)\/rotate$/);
+  if (rotateMatch && request.method === "POST") {
+    return dispatchToConnector(env, rotateMatch[1], request);
+  }
+
+  const connectorMatch = url.pathname.match(/^\/admin\/connectors\/([^/]+)$/);
+  if (connectorMatch && ["GET", "POST", "PATCH", "DELETE"].includes(request.method)) {
+    return dispatchToConnector(env, connectorMatch[1], request);
+  }
+
+  const oauthAdmin = matchOAuthAdminRoute(url.pathname, request.method);
+  if (oauthAdmin) return dispatchToConnector(env, oauthAdmin.connectorId, request);
+
+  return jsonResponse(404, { error: "Not found." });
+}
 
 function dispatchToConnector(env: Env, connectorId: string, request: Request): Response | Promise<Response> {
   if (!CONNECTOR_ID_PATTERN.test(connectorId)) {
@@ -168,7 +209,7 @@ async function handleJwks(request: Request, env: Env): Promise<Response> {
   }
 }
 
-async function handleListConnectors(env: Env): Promise<Response> {
+async function handleListConnectors(env: Env, publicOrigin: string): Promise<Response> {
   const registry = getRegistryStub(env);
   const indexEntries = await registry.list();
 
@@ -178,6 +219,7 @@ async function handleListConnectors(env: Env): Promise<Response> {
       const stub = env.CONNECTOR.get(env.CONNECTOR.idFromName(entry.connectorId));
       try {
         const statusResponse = await stub.fetch(`https://internal/admin/connectors/${encodeURIComponent(entry.connectorId)}`);
+        if (!statusResponse.ok) throw new Error("Connector status unavailable.");
         const status = (await statusResponse.json()) as {
           provisioned: boolean;
           label: string | null;
@@ -238,7 +280,7 @@ async function handleListConnectors(env: Env): Promise<Response> {
     await Promise.all(staleIds.map((id) => registry.remove(id).catch(() => undefined)));
   }
 
-  return jsonResponse(200, { connectors: connectors.filter((entry) => entry !== null) });
+  return jsonResponse(200, { publicOrigin, connectors: connectors.filter((entry) => entry !== null) });
 }
 
 async function handleLogin(request: Request, env: Env): Promise<Response> {
@@ -313,7 +355,7 @@ async function authorizeAdminRequest(request: Request, env: Env): Promise<"beare
     if (!bearerRetryAfter && await secretsMatch(bearerToken, env.RELAY_ADMIN_TOKEN)) return "bearer";
   }
 
-  const sessionToken = parseCookies(request.headers.get("Cookie"))[SESSION_COOKIE_NAME];
+  const sessionToken = !consoleDisabled(env) && parseCookies(request.headers.get("Cookie"))[SESSION_COOKIE_NAME];
   if (sessionToken) {
     const retryAfter = await rateLimit(request, env, "console-session");
     if (retryAfter) return adminLimitResponse("Too many admin session requests.", retryAfter);

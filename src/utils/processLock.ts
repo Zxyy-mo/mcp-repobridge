@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { ensureSafeDirectory, isMissingFile } from "./safeFile.js";
+import { windowsSafeFile } from "./windowsFiles.js";
 
 // Use a private, stable local file. SQLite holds the OS lock until the
 // connection closes, including when the owning process exits unexpectedly.
@@ -10,7 +11,7 @@ export async function acquireProcessLock(filePath: string, timeoutMs: number): P
   const databasePath = path.resolve(filePath);
   const directory = path.dirname(databasePath);
   const uid = process.getuid?.();
-  if (uid !== undefined) await ensureSafeDirectory(directory, { privateOwner: true });
+  if (uid !== undefined || process.platform === "win32") await ensureSafeDirectory(directory, { privateOwner: true });
   const directoryStat = await fs.lstat(directory);
   if (!directoryStat.isDirectory() || (uid !== undefined && (directoryStat.uid !== uid || (directoryStat.mode & 0o077) !== 0))) {
     throw new Error("Process lock directory must be private and owned by the current user.");
@@ -24,6 +25,9 @@ export async function acquireProcessLock(filePath: string, timeoutMs: number): P
     throw new Error("Unsafe process lock file.");
   }
   const { DatabaseSync } = await import("node:sqlite");
+  if (process.platform === "win32" && !windowsSafeFile(databasePath, { privateOwner: true, singleLink: true })) {
+    throw new Error("Unsafe Windows process lock file");
+  }
   const deadline = performance.now() + timeoutMs;
   const database = new DatabaseSync(databasePath);
   try {

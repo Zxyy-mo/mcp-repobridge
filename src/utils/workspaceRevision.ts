@@ -1,6 +1,5 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
 import { ensurePrivateHandoffDirectory, isInside } from "../codexHandoff/privateState.js";
 import { spawnLimited } from "./childProcess.js";
@@ -158,7 +157,16 @@ async function linkMetadata(source: string, name: string, snapshot: string, kind
   if (!(kind === "file" ? stat?.isFile() : stat?.isDirectory()) || await fs.realpath(original) !== original) {
     throw new Error("Unsafe Git metadata path");
   }
-  await fs.symlink(original, path.join(snapshot, name), kind === "file" ? "file" : "dir");
+  if (process.platform === "win32" && kind === "file") {
+    const handle = await openRegularFile(original, { singleLink: true });
+    try {
+      const { size } = await handle.stat();
+      if (size > 64 * 1024 * 1024) throw new Error("Git index exceeds snapshot budget");
+      await fs.writeFile(path.join(snapshot, name), await readBoundedFile(handle, size), { flag: "wx" });
+    } finally { await handle.close(); }
+  } else {
+    await fs.symlink(original, path.join(snapshot, name), kind === "file" ? "file" : process.platform === "win32" ? "junction" : "dir");
+  }
 }
 
 function parseStatusPaths(value: string): string[] {
@@ -178,8 +186,8 @@ async function runGit(root: string, snapshot: string, gitPath: string, args: str
   try {
     const result = await spawnLimited("git", [
       "--no-pager", "-C", root, `--git-dir=${snapshot}`, `--work-tree=${root}`,
-      "-c", "core.fsmonitor=false", "-c", `core.hooksPath=${os.devNull}`,
-      "-c", `core.attributesFile=${os.devNull}`, "-c", `core.excludesFile=${os.devNull}`,
+      "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+      "-c", "core.attributesFile=/dev/null", "-c", "core.excludesFile=/dev/null",
       "-c", "credential.helper=", ...args
     ], {
       timeoutMs: 10000,
@@ -189,8 +197,8 @@ async function runGit(root: string, snapshot: string, gitPath: string, args: str
         LANG: "C",
         LC_ALL: "C",
         GIT_CONFIG_NOSYSTEM: "1",
-        GIT_CONFIG_GLOBAL: os.devNull,
-        GIT_CONFIG_SYSTEM: os.devNull,
+        GIT_CONFIG_GLOBAL: "/dev/null",
+        GIT_CONFIG_SYSTEM: "/dev/null",
         GIT_ALLOW_PROTOCOL: "",
         GIT_NO_LAZY_FETCH: "1",
         GIT_NO_REPLACE_OBJECTS: "1",

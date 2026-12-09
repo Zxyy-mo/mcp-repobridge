@@ -45,7 +45,7 @@ import {
   type ResponseErrorMessage,
   type ResponseHeadMessage
 } from "./protocol.js";
-import { generatePairingSecret, secretMatchesHash, sha256Hex } from "./security.js";
+import { adminResponse, generatePairingSecret, secretMatchesHash, sha256Hex } from "./security.js";
 import type { ConnectorRegistry } from "./registry.js";
 import { ConnectorOAuth, ensureOAuthTables, oauthErrorResponse } from "./connectorOAuth.js";
 import {
@@ -65,12 +65,14 @@ export interface Env {
   RELAY_ADMIN_TOKEN?: string;
   RELAY_ADMIN_PASSWORD?: string;
   RELAY_PUBLIC_ORIGIN?: string;
+  RELAY_ADMIN_ORIGIN?: string;
+  RELAY_DISABLE_CONSOLE?: string;
   RELAY_OAUTH_ALLOW_LOOPBACK_REDIRECTS?: string;
   RELAY_OAUTH_ALLOW_VERTEX_REDIRECT?: string;
   RELAY_OAUTH_ALLOWED_ORIGINS?: string;
   // Bound only when relay/console has been built and wrangler.toml's
   // [assets] block is active; see worker.ts's static-asset fallback.
-  ASSETS?: Fetcher;
+  ASSETS?: Pick<Fetcher, "fetch">;
   // Overrides how long a request waits for the runner's response headers.
   // Unset in production (30s); the test suite sets a short value.
   RELAY_HEAD_TIMEOUT_MS?: string;
@@ -169,6 +171,11 @@ export class RelayConnector extends DurableObject<Env> {
     const attachMatch = url.pathname.match(/^\/relay\/[^/]+\/attach$/);
     if (attachMatch) return this.handleAttach(request);
 
+    if (url.pathname.startsWith("/admin/")) return adminResponse(() => this.handleAdmin(request, url));
+    return jsonResponse(404, { error: "Not found." });
+  }
+
+  private async handleAdmin(request: Request, url: URL): Promise<Response> {
     const rotateMatch = url.pathname.match(/^\/admin\/connectors\/([^/]+)\/rotate$/);
     if (rotateMatch && request.method === "POST") return this.handleRotate(rotateMatch[1]);
 
@@ -244,50 +251,54 @@ export class RelayConnector extends DurableObject<Env> {
         body.nextAuthGeneration === body.expectedAuthGeneration) {
         return jsonResponse(400, { error: "Invalid authentication mode transition." });
       }
-      if (!modeChanged || body.expectedAuthGeneration !== originalGeneration) return stale();
+      if ((!modeChanged && authMode !== "oauth") || body.expectedAuthGeneration !== originalGeneration) return stale();
     }
-    const authGeneration = modeChanged ? (body.nextAuthGeneration ?? crypto.randomUUID()) : originalGeneration;
-    const nextPairingSecret = modeChanged ? generatePairingSecret() : null;
+    const verifyLegacyPairing = body.expectedPairingSecret !== undefined;
+    if (verifyLegacyPairing && (!planned || !originalPairingHash || typeof body.expectedPairingSecret !== "string" ||
+        !await secretMatchesHash(body.expectedPairingSecret, originalPairingHash))) {
+      return jsonResponse(403, { error: "Legacy connector pairing was not verified." });
+    }
+    const nextGeneration = typeof body.nextAuthGeneration === "string" ? body.nextAuthGeneration
+      : modeChanged ? crypto.randomUUID() : null;
+    const nextPairingSecret = nextGeneration ? generatePairingSecret() : null;
     const nextPairingSecretHash = nextPairingSecret ? await sha256Hex(nextPairingSecret) : null;
     if (!kv.get("pairingSecretHash")) return notFound();
-    if (this.#oauth.authMode !== originalMode || this.#oauth.authGeneration !== originalGeneration ||
+    if ((verifyLegacyPairing && this.activeRunnerSocket()) ||
+      this.#oauth.authMode !== originalMode || this.#oauth.authGeneration !== originalGeneration ||
       kv.get<string>("pairingSecretHash") !== originalPairingHash) return stale();
     const label = body.label === undefined ? kv.get<string | null>("label") ?? null : typeof body.label === "string" ? body.label.slice(0, 200) : null;
     const createdAt = kv.get<string>("createdAt") ?? null;
     const now = new Date().toISOString();
-    const rotatedAt = modeChanged ? now : kv.get<string>("rotatedAt") ?? null;
+    const rotatedAt = nextGeneration ? now : kv.get<string>("rotatedAt") ?? null;
     storage.transactionSync(() => {
       if (body.label !== undefined) kv.put("label", label);
-      if (modeChanged) {
+      if (nextGeneration) {
         kv.put("authMode", authMode);
-        kv.put("authGeneration", authGeneration);
+        kv.put("authGeneration", nextGeneration);
         if (nextPairingSecretHash) {
           kv.put("pairingSecretHash", nextPairingSecretHash);
           kv.put("rotatedAt", now);
         }
-        this.#oauth.invalidateAuthorization();
+        this.#oauth.invalidateAuthorization(modeChanged ? undefined : { from: originalGeneration, to: nextGeneration });
       }
     });
-    if (modeChanged) {
-      // Switching auth mode must immediately terminate all open proxy streams AND
-      // detach/invalidate the old runner so an OAuth runner can never stay attached
-      // after switching to Bearer (or vice versa).
-      this.failAllPending("Connector authentication mode changed.");
-      await this.detachRunner(CLOSE_ROTATED, "authentication mode changed");
+    if (nextGeneration) {
+      this.failAllPending("Connector authorization changed.");
+      await this.detachRunner(CLOSE_ROTATED, "connector authorization changed");
     }
     await this.syncRegistry(async (registry) => {
       await registry.recordUpdated(connectorId, {
         label: body.label === undefined ? undefined : label,
         authMode: body.authMode === undefined ? undefined : authMode
       });
-      if (modeChanged) {
+      if (nextGeneration) {
         await registry.recordRotated(connectorId, now);
       }
     });
     return jsonResponse(200, {
       label,
       authMode,
-      authGeneration,
+      authGeneration: nextGeneration ?? originalGeneration,
       createdAt,
       rotatedAt,
       ...(nextPairingSecret ? { pairingSecret: nextPairingSecret } : {})
@@ -346,6 +357,7 @@ export class RelayConnector extends DurableObject<Env> {
     const socket = this.activeRunnerSocket();
     return jsonResponse(200, {
       provisioned: Boolean(kv.get("pairingSecretHash")),
+      supportsPlannedAuthModeChange: true,
       label: kv.get<string | null>("label") ?? null,
       createdAt: kv.get<string>("createdAt") ?? null,
       rotatedAt: kv.get<string>("rotatedAt") ?? null,

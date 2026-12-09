@@ -24,6 +24,10 @@ describe("workspace snapshot", () => {
     await fs.writeFile(path.join(root, "src", "config", "index.ts"), "export const defaults = {};\n");
     await fs.writeFile(path.join(root, "src", "index.ts"), "export const value = 1;\n", { mode: 0o444 });
     await fs.writeFile(path.join(root, ".ENV.local"), "SECRET=value\n");
+    await fs.writeFile(path.join(root, ".dev.vars"), "SECRET=value\n");
+    await fs.writeFile(path.join(root, "src", ".Dev.Vars.preview"), "SECRET=value\n");
+    await fs.mkdir(path.join(root, ".Wrangler"));
+    await fs.writeFile(path.join(root, ".Wrangler", "state"), "private");
     await fs.writeFile(path.join(root, "src", "Credentials"), "secret\n");
     await fs.mkdir(path.join(root, ".secure-mcp"));
     await fs.writeFile(path.join(root, ".secure-mcp", "token"), "token\n");
@@ -45,7 +49,10 @@ describe("workspace snapshot", () => {
     await fs.writeFile(path.join(snapshot.workspacePath, "src", "index.ts"), "changed in snapshot\n");
     await expect(fs.readFile(path.join(root, "src", "index.ts"), "utf8"))
       .resolves.toBe("export const value = 1;\n");
-    expect(snapshot.summary.sensitiveEntriesSkipped).toBe(3);
+    for (const file of [".dev.vars", "src/.Dev.Vars.preview", ".Wrangler"]) {
+      await expect(fs.stat(path.join(snapshot.workspacePath, file))).rejects.toMatchObject({ code: "ENOENT" });
+    }
+    expect(snapshot.summary.sensitiveEntriesSkipped).toBe(6);
 
     await removeWorkspaceSnapshot(snapshot.workspacePath);
     await expect(fs.stat(snapshot.root)).rejects.toThrow();

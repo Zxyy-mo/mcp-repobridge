@@ -104,6 +104,14 @@ describe.skipIf(!supported)("direct workspace editing", () => {
     expect(await fs.readFile(outside, "utf8")).toBe("untouched");
   });
 
+  it.each([".dev.vars", ".DEV.VARS.preview", ".Wrangler/state"])("rejects a direct edit to %s", async (file) => {
+    const edits = new WorkspaceEditService(root);
+    await expect(edits.edit(directConfig(), {
+      operationId: "relay-secrets", operations: [{ action: "create", path: file, content: "changed" }]
+    })).rejects.toMatchObject({ toolCode: "EDIT_PATH_DENIED" });
+    await expect(fs.stat(path.join(root, file))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
   it.skipIf(process.getuid?.() === 0)("rolls back the first file when a later publish fails", async () => {
     const confined = path.join(root, "locked");
     await fs.mkdir(confined, { mode: 0o500 });

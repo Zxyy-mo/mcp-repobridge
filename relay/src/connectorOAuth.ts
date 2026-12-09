@@ -235,10 +235,16 @@ export class ConnectorOAuth {
       ORDER BY created_at DESC`, Date.now(), this.authGeneration).toArray();
   }
 
-  invalidateAuthorization(): void {
+  invalidateAuthorization(renewClients?: { from: string | null; to: string }): void {
     const sql = this.storage.sql;
     sql.exec("UPDATE oauth_grants SET revoked_at = ? WHERE revoked_at IS NULL", Date.now());
-    sql.exec("DELETE FROM oauth_pending_auth; DELETE FROM oauth_codes; DELETE FROM oauth_clients; DELETE FROM oauth_rotated_tokens; DELETE FROM oauth_consent_lockout");
+    sql.exec("DELETE FROM oauth_pending_auth; DELETE FROM oauth_codes; DELETE FROM oauth_rotated_tokens");
+    if (renewClients) {
+      // Client registration survives a capability change. Each client must obtain new consent.
+      sql.exec("UPDATE oauth_clients SET auth_generation = ? WHERE auth_generation = ?", renewClients.to, renewClients.from);
+    } else {
+      sql.exec("DELETE FROM oauth_clients; DELETE FROM oauth_consent_lockout");
+    }
   }
 
   async admin(request: Request, route: OAuthAdminRoute): Promise<Response> {

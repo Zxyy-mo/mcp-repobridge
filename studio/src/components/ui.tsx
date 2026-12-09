@@ -445,3 +445,33 @@ export function ModalDialog({
     </dialog>
   );
 }
+
+// Keeps a failing tab from blanking the whole Studio; other tabs stay usable.
+export class PanelErrorBoundary extends React.Component<
+  { children: React.ReactNode; resetKey?: string },
+  { error?: Error }
+> {
+  state: { error?: Error } = {};
+
+  static getDerivedStateFromError(error: Error) {
+    return { error };
+  }
+
+  componentDidUpdate(previous: { resetKey?: string }) {
+    if (previous.resetKey !== this.props.resetKey && this.state.error) this.setState({ error: undefined });
+  }
+
+  render() {
+    if (!this.state.error) return this.props.children;
+    return (
+      <div className="p-5">
+        <Alert variant="destructive" role="alert" className="flex flex-wrap items-center gap-3">
+          <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+            这个页面显示出错：{this.state.error.message}。其他标签页不受影响；刷新页面或重启 Studio 后再试。
+          </span>
+          <Button size="xs" variant="outline" onClick={() => this.setState({ error: undefined })}>重试</Button>
+        </Alert>
+      </div>
+    );
+  }
+}

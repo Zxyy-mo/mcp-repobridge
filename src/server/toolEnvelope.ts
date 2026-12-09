@@ -428,6 +428,15 @@ function summarizeEnvelope(envelope: ToolEnvelope): string {
     return `${envelope.meta.tool} failed [${envelope.error?.code ?? "UNKNOWN"}]: ${envelope.error?.message ?? "Unknown error"}`;
   }
   const data = isRecord(envelope.data) ? envelope.data : undefined;
+  if (data && (envelope.meta.tool === "codex_task_status" || envelope.meta.tool === "codex_task_tail")) {
+    const task = isRecord(data.task) ? data.task : data;
+    const state = `Task ${String(task.id ?? task.taskId)} is ${String(task.status)}.`;
+    const approval = task.awaitingLocalApproval;
+    const wait = isRecord(approval)
+      ? ` Waiting for local approval in Studio (${String(approval.kind ?? "operation")})${approval.since ? " since " + String(approval.since) : ""}.` : "";
+    const failure = task.providerId && task.status === "failed" && isRecord(task.result) ? task.result.stderrTail : undefined;
+    return [state + wait, failure, envelope.nextAction?.reason].filter(Boolean).join(" ");
+  }
   if (envelope.meta.tool === "workspace_edit" && data && Array.isArray(data.changes)) {
     const paths = data.changes.map((change) => isRecord(change) ? String(change.path) : "").join(", ");
     return `Saved ${data.changes.length} workspace files (${String(data.changeId)}). ${paths}`;

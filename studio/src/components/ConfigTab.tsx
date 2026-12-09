@@ -3,27 +3,34 @@ import {
   CheckCircle2,
   ChevronDown,
   FolderGit2,
+  Globe,
   Play,
+  Trash2,
+  X,
   XCircle
 } from "lucide-react";
-import type {
-  BridgeStatusSnapshot,
-  ClientPreset,
-  EnvironmentInspection,
-  RelayAuthMode,
-  SafetyMode,
-  SessionMode,
-  StudioProject,
-  ToolProfile,
-  ToolResultMode,
-  TunnelMode
+import {
+  detectLocalProxyApi,
+  type AgentPaths,
+  type BridgeStatusSnapshot,
+  type ClientPreset,
+  type EnvironmentInspection,
+  type RelayAuthMode,
+  type SafetyMode,
+  type SessionMode,
+  type StudioProject,
+  type ToolProfile,
+  type ToolResultMode,
+  type TunnelMode
 } from "@/lib/api";
 import { CLIENT_PRESETS, SAFETY_MODES, TUNNEL_MODES, normalizeUrlOrigin } from "@/lib/presets";
 import { WorkspaceEditHistory } from "./WorkspaceEditHistory";
+import { HandoffWorker } from "./HandoffWorker";
 import { cn } from "@/lib/utils";
 import { Alert, Badge, Button, Input, Label, Select, StatusDot, type BadgeVariant } from "./ui";
 
 export type ConfigFormValues = {
+  handoffAgents: AgentPaths;
   name: string;
   clientPreset: ClientPreset;
   safetyMode: SafetyMode;
@@ -37,6 +44,7 @@ export type ConfigFormValues = {
   maxOutputBytes: string;
   publicBaseUrl: string;
   relayBaseUrl: string;
+  relayProxyUrl: string;
   relayConnectorId: string;
   relayAuthMode: RelayAuthMode;
   relayAdminToken: string;
@@ -52,10 +60,13 @@ export function ConfigTab({
   inspecting,
   busyAction,
   dirty,
+  nativePickerSupported,
   onChange,
   onPresetChange,
   onInspect,
-  onApplyAndStart
+  onApplyAndStart,
+  onOpenApprovals,
+  onRemoveProject
 }: {
   project: StudioProject;
   values: ConfigFormValues;
@@ -64,12 +75,43 @@ export function ConfigTab({
   inspecting: boolean;
   busyAction: "start" | "stop" | "rotate" | "export" | null;
   dirty: boolean;
+  nativePickerSupported?: boolean;
   onChange: (patch: Partial<ConfigFormValues>) => void;
   onPresetChange: (preset: ClientPreset) => void;
   onInspect: () => void;
   onApplyAndStart: (event: React.FormEvent<HTMLFormElement>) => void;
+  onOpenApprovals?: () => void;
+  onRemoveProject: () => void;
 }) {
   const isRunning = Boolean(status?.running);
+  const [detectingProxy, setDetectingProxy] = React.useState(false);
+  const [proxyDetectHint, setProxyDetectHint] = React.useState<{ ok: boolean; text: string } | null>(null);
+
+  React.useEffect(() => {
+    setProxyDetectHint(null);
+  }, [project.id]);
+
+  async function handleDetectSystemProxy() {
+    setDetectingProxy(true);
+    setProxyDetectHint(null);
+    try {
+      const res = await detectLocalProxyApi();
+      if (res.detected && res.proxyUrl) {
+        onChange({ relayProxyUrl: res.proxyUrl });
+        const sourceLabel = res.source === "env" ? "环境变量" : "本机系统代理";
+        setProxyDetectHint({ ok: true, text: `已填入${sourceLabel} ${res.proxyUrl}（保存并启动后生效）` });
+      } else {
+        setProxyDetectHint({ ok: false, text: "未检测到已启用的系统代理；如需代理请手动输入地址，否则留空沿用环境变量（未配置时直连）。" });
+      }
+    } catch (error) {
+      setProxyDetectHint({
+        ok: false,
+        text: error instanceof Error ? `检测失败：${error.message}` : "检测系统代理失败"
+      });
+    } finally {
+      setDetectingProxy(false);
+    }
+  }
   const saveStatusText = dirty
     ? "有未保存的更改"
     : isRunning
@@ -190,6 +232,16 @@ export function ConfigTab({
             </div>
           )}
         </fieldset>
+        {values.safetyMode === "sandbox-plus-handoff" && (
+          <HandoffWorker
+            key={project.id}
+            projectRoot={project.projectRoot}
+            paths={values.handoffAgents}
+            nativePickerSupported={nativePickerSupported}
+            onOpenApprovals={isRunning && status?.safetyMode === "sandbox-plus-handoff" ? onOpenApprovals : undefined}
+            onChange={(handoffAgents) => onChange({ handoffAgents })}
+          />
+        )}
         {inspection?.directEditAvailable !== false && <WorkspaceEditHistory key={project.id} projectId={project.id} />}
       </ConfigSection>
 
@@ -341,6 +393,57 @@ export function ConfigTab({
                   placeholder="仅用于向你确认的 Worker 申请配对，不落盘"
                 />
               </div>
+              <div className="space-y-1.5 sm:col-span-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <Label htmlFor="cfg-relay-proxy">出站代理（可选，留空沿用环境变量）</Label>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="xs"
+                    disabled={detectingProxy}
+                    onClick={() => void handleDetectSystemProxy()}
+                  >
+                    <Globe className="size-3" aria-hidden="true" />
+                    {detectingProxy ? "检测中..." : "检测系统代理"}
+                  </Button>
+                </div>
+                <div className="relative">
+                  <Input
+                    id="cfg-relay-proxy"
+                    name="cfgRelayProxyUrl"
+                    value={values.relayProxyUrl}
+                    onChange={(e) => {
+                      onChange({ relayProxyUrl: e.target.value });
+                      if (proxyDetectHint) setProxyDetectHint(null);
+                    }}
+                    placeholder="留空沿用环境变量（未配置时直连）；若直连 workers.dev 超时，填如 http://127.0.0.1:7890 或 http://127.0.0.1:7897"
+                    className={values.relayProxyUrl ? "pr-8 font-mono text-xs" : "font-mono text-xs"}
+                  />
+                  {values.relayProxyUrl && (
+                    <button
+                      type="button"
+                      aria-label="清空出站代理"
+                      title="清空（恢复直连）"
+                      onClick={() => {
+                        onChange({ relayProxyUrl: "" });
+                        setProxyDetectHint(null);
+                      }}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 cursor-pointer rounded p-0.5 text-muted-foreground hover:bg-hover hover:text-foreground"
+                    >
+                      <X className="size-3.5" aria-hidden="true" />
+                    </button>
+                  )}
+                </div>
+                {proxyDetectHint ? (
+                  <p className={cn("text-[11px] leading-relaxed", proxyDetectHint.ok ? "text-status-success" : "text-muted-foreground")}>
+                    {proxyDetectHint.text}
+                  </p>
+                ) : (
+                  <p className="text-[11px] leading-relaxed text-muted-foreground">
+                    用于本机连接 Cloudflare Worker（配对、WebSocket 隧道、OAuth 公钥拉取），并自动透传给本地托管 Agent（Claude / Codex / agy）；本机 127.0.0.1 流量始终直连。网络可直连时请留空。
+                  </p>
+                )}
+              </div>
             </div>
           )}
 
@@ -438,6 +541,32 @@ export function ConfigTab({
               </div>
             </div>
           </details>
+        </div>
+      </ConfigSection>
+
+      {/* 5. Remove Project */}
+      <ConfigSection
+        title="5 · 从工作台移除项目"
+        description="仅停止该项目的本地桥接服务（及托管 Agent Worker）并从 Studio 侧边栏移除记录，绝不会删除你硬盘里的任何源代码。"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-[10px] border border-destructive/25 bg-card px-4 py-3">
+          <div className="min-w-0 flex-1 space-y-0.5">
+            <div className="text-xs font-medium text-foreground">移除「{project.name}」</div>
+            <p className="truncate font-mono text-[11px] text-muted-foreground" title={project.projectRoot}>
+              {project.projectRoot}
+            </p>
+          </div>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={busyAction !== null}
+            onClick={onRemoveProject}
+            className="shrink-0 border-destructive/35 text-destructive hover:bg-destructive hover:text-destructive-foreground"
+          >
+            <Trash2 className="size-3.5" aria-hidden="true" />
+            从工作台移除
+          </Button>
         </div>
       </ConfigSection>
         </div>

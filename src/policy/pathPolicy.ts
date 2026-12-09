@@ -2,10 +2,11 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { PolicyError } from "./errors.js";
 
-export const SECRET_PATH_POLICY_VERSION = 2;
+export const SECRET_PATH_POLICY_VERSION = 3;
 
 export const SECRET_FILE_NAMES = new Set(["id_rsa", "id_ed25519", ".npmrc", "credentials", "config"]);
-export const SECRET_DIRECTORY_NAMES = new Set([".secure-mcp", ".ssh", ".aws", ".gcloud", ".azure", ".config"]);
+export const SECRET_DIRECTORY_NAMES = new Set([".secure-mcp", ".ssh", ".aws", ".gcloud", ".azure", ".config", ".wrangler"]);
+export const SECRET_ENV_FILE_NAMES = [".env", ".dev.vars"];
 export function isDirectEditProtected(relative: string): boolean {
   return relative.split(/[\\/]/).some((part) => {
     const name = part.toLowerCase();
@@ -13,7 +14,9 @@ export function isDirectEditProtected(relative: string): boolean {
   });
 }
 
-const ENV_NAME = /^\.env(?:\.|$)/i;
+function isEnvFileName(name: string): boolean {
+  return SECRET_ENV_FILE_NAMES.some((base) => name === base || name.startsWith(base + "."));
+}
 
 type EntryType = "file" | "directory";
 
@@ -51,6 +54,9 @@ export async function resolveWorkspacePath(
     const realCandidate = await fs.realpath(candidate);
     if (!isSubpath(rootReal, realCandidate) || (options.followSymlinks === false && realCandidate !== candidate)) {
       throw new PolicyError(`Symlink escapes workspace: ${requestedPath}`);
+    }
+    if (options.directEdit && isDirectEditProtected(path.relative(rootReal, realCandidate))) {
+      throw new PolicyError("Protected workspace path");
     }
     if (options.denySecretsRead || options.directEdit) {
       const type = options.entryType ?? ((await fs.lstat(realCandidate)).isDirectory() ? "directory" : "file");
@@ -104,8 +110,8 @@ function secretPathReason(relativePath: string, type: EntryType): "path" | "file
   const basename = parts.at(-1) ?? "";
   if (parts.some((part) => SECRET_DIRECTORY_NAMES.has(part))) return "path";
   const directories = type === "directory" ? parts : parts.slice(0, -1);
-  if (directories.some((part) => ENV_NAME.test(part))) return "path";
-  if (type === "file" && (ENV_NAME.test(basename) || SECRET_FILE_NAMES.has(basename))) return "file";
+  if (directories.some(isEnvFileName)) return "path";
+  if (type === "file" && (isEnvFileName(basename) || SECRET_FILE_NAMES.has(basename))) return "file";
   return undefined;
 }
 

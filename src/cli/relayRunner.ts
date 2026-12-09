@@ -54,6 +54,7 @@ async function main(): Promise<void> {
   await runRelayRunner({
     connectorId: config.relay.connectorId,
     relayBaseUrl: config.relay.relayBaseUrl,
+    ...(config.relay.proxyUrl ? { proxyUrl: config.relay.proxyUrl } : {}),
     pairingSecret,
     localMcpUrl,
     ...(localRelaySecret ? { localRelaySecret } : {}),

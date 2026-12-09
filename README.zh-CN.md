@@ -129,10 +129,17 @@ Docker 不是完美安全边界。这个项目做的是风险收敛，不是魔�
 支持图形化选择项目目录、网页客户端模式（Gemini 网页经第三方扩展 `MCP-SuperAssistant` / Gemini 官方 `DevMode` / ChatGPT 远端 MCP）、安全模式与网络方式，并一键导出客户端配置与查看实时审计日志（仅监听 `127.0.0.1:8766`，永不暴露公网）：
 
 ```bash
-npm ci && npm run build
-npm ci --prefix studio && npm run build:studio
-npm run ui
+# 一键启动（自动检查 Node 版本、按需安装依赖与前后端编译，然后打开 Studio）
+npm run up
+
+# 在 npm 的 -- 分隔符后传入 Studio 参数
+npm run up -- --port 8768 --no-open
 ```
+
+- **Windows**：直接双击根目录的 `start.cmd`，或在 PowerShell 运行 `.\start.ps1`
+- **macOS / Linux**：运行 `./start.sh`
+- **Cloudflare Worker Relay 一键部署**（可选，供 Gemini DevMode / 多项目固定 URL 使用）：运行 `npm run relay:deploy`（详见 [docs/13-worker-relay.md](docs/13-worker-relay.md)）
+- 手动启动时，先运行 `npm ci && npm ci --prefix studio` 安装根目录和 Studio 的依赖，再运行 `npm run build:all && npm run ui`。
 
 > 零门槛完整步骤（含零公网 Gemini 网页 `MCP-SuperAssistant` 兼容方案、远端隧道/Relay、Docker 沙箱与 FAQ 排查）请直接看：**[docs/14-快速上手与本地配置中心.md](docs/14-快速上手与本地配置中心.md)**。
 
@@ -387,6 +394,7 @@ npm run test:e2e
 - [docs/05-review-checklist.md](docs/05-review-checklist.md)
 - [docs/06-threat-model.md](docs/06-threat-model.md)
 - [docs/10-codex-handoff.md](docs/10-codex-handoff.md)
+- [Web Gemini 调用本地 Agent：Windows 队列、Studio Worker、ACP 接入与实测步骤](docs/17-studio-agent-worker.md)
 - [docs/11-linux-server-tunnel.md](docs/11-linux-server-tunnel.md)
 - [docs/13-worker-relay.md](docs/13-worker-relay.md)
 - [docs/12-中文使用指南.md](docs/12-中文使用指南.md)

@@ -2,17 +2,26 @@ import * as React from "react";
 import {
   ArrowLeft,
   ArrowRight,
+  Bot,
   Check,
   CheckCircle2,
   FolderOpen,
+  Globe,
   Play,
+  RefreshCw,
   Save,
+  X,
   XCircle
 } from "lucide-react";
 import {
   addProjectApi,
+  detectLocalProxyApi,
   inspectProject,
   pickDirectoryApi,
+  scanLocalAgents,
+  type AgentDiscoveryResult,
+  type AgentId,
+  type AgentPaths,
   type ClientPreset,
   type EnvironmentInspection,
   type RelayAuthMode,
@@ -34,11 +43,17 @@ import { cn } from "@/lib/utils";
 import { Alert, Badge, Button, Input, Label, ModalDialog, Select } from "./ui";
 
 const STEP_LABELS = ["选择目录", "接入客户端", "权限安全", "网络与启动"] as const;
+const WIZARD_AGENTS: ReadonlyArray<{ id: AgentId; label: string }> = [
+  { id: "agy", label: "Antigravity CLI" },
+  { id: "claude", label: "Claude Code CLI" },
+  { id: "codex", label: "Codex CLI" }
+];
 
 export function AddProjectWizardModal({
   open,
   suggestedPort,
   nativePickerSupported,
+  platform,
   trustedRelayBaseUrl,
   onClose,
   onCreated
@@ -46,19 +61,29 @@ export function AddProjectWizardModal({
   open: boolean;
   suggestedPort: number;
   nativePickerSupported: boolean;
+  platform?: string;
   trustedRelayBaseUrl?: string;
   onClose: () => void;
   onCreated: (project: StudioProject, autoStarted: boolean) => void;
 }) {
+  const isWindows = platform === "win32" || (platform === undefined && typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent));
   const [step, setStep] = React.useState(0);
   const [projectRoot, setProjectRoot] = React.useState("");
   const [name, setName] = React.useState("");
   const [port, setPort] = React.useState(String(suggestedPort));
   const [clientPreset, setClientPreset] = React.useState<ClientPreset>("gemini-superassistant");
   const [safetyMode, setSafetyMode] = React.useState<SafetyMode>("read-only-strict");
+  const [handoffAgents, setHandoffAgents] = React.useState<AgentPaths>({});
+  const [agentScan, setAgentScan] = React.useState<AgentDiscoveryResult | null>(null);
+  const [agentScanAttempted, setAgentScanAttempted] = React.useState(false);
+  const [scanningAgents, setScanningAgents] = React.useState(false);
+  const [agentScanError, setAgentScanError] = React.useState<string | null>(null);
   const [tunnel, setTunnel] = React.useState<TunnelMode>("none");
   const [publicBaseUrl, setPublicBaseUrl] = React.useState("");
   const [relayBaseUrl, setRelayBaseUrl] = React.useState(trustedRelayBaseUrl ?? "");
+  const [relayProxyUrl, setRelayProxyUrl] = React.useState("");
+  const [detectingProxy, setDetectingProxy] = React.useState(false);
+  const [proxyDetectHint, setProxyDetectHint] = React.useState<string | null>(null);
   const [relayConnectorId, setRelayConnectorId] = React.useState("");
   const [relayAuthMode, setRelayAuthMode] = React.useState<RelayAuthMode>("bearer");
   const [relayAdminToken, setRelayAdminToken] = React.useState("");
@@ -72,14 +97,17 @@ export function AddProjectWizardModal({
 
   const openGenRef = React.useRef(0);
   const inspectSeqRef = React.useRef(0);
+  const agentScanSeqRef = React.useRef(0);
   const projectRootRef = React.useRef(projectRoot);
   projectRootRef.current = projectRoot;
 
   React.useEffect(() => {
     openGenRef.current += 1;
     inspectSeqRef.current += 1;
+    agentScanSeqRef.current += 1;
     setInspecting(false);
     setPickingDir(false);
+    setScanningAgents(false);
     setSubmitting(null);
     setRelayAdminToken("");
     setError(null);
@@ -90,9 +118,15 @@ export function AddProjectWizardModal({
       setPort(String(suggestedPort));
       setClientPreset("gemini-superassistant");
       setSafetyMode("read-only-strict");
+      setHandoffAgents({});
+      setAgentScan(null);
+      setAgentScanAttempted(false);
+      setAgentScanError(null);
       setTunnel("none");
       setPublicBaseUrl("");
       setRelayBaseUrl(trustedRelayBaseUrl ?? "");
+      setRelayProxyUrl("");
+      setProxyDetectHint(null);
       setRelayConnectorId("");
       setRelayAuthMode("bearer");
       setRelayUrlApproved(Boolean(trustedRelayBaseUrl));
@@ -151,6 +185,9 @@ export function AddProjectWizardModal({
       if (res.path) {
         setProjectRoot(res.path);
         projectRootRef.current = res.path;
+        setAgentScan(null);
+        setAgentScanAttempted(false);
+        setHandoffAgents({});
         const parts = res.path.replace(/[\\/]+$/, "").split(/[\\/]/);
         setName(parts[parts.length - 1] || "");
         await runQuickInspect(res.path);
@@ -174,6 +211,53 @@ export function AddProjectWizardModal({
       setTunnel(meta.recommendedTunnel);
       setRelayAuthMode(meta.recommendedRelayAuthMode);
     }
+  }
+
+  const runWizardAgentScan = React.useCallback(async () => {
+    const gen = openGenRef.current;
+    const seq = ++agentScanSeqRef.current;
+    setAgentScanAttempted(true);
+    setScanningAgents(true);
+    setAgentScanError(null);
+    try {
+      const result = await scanLocalAgents(projectRootRef.current.trim() || undefined);
+      if (gen !== openGenRef.current || seq !== agentScanSeqRef.current) return;
+      setAgentScan(result);
+    } catch (err) {
+      if (gen !== openGenRef.current || seq !== agentScanSeqRef.current) return;
+      setAgentScanError(err instanceof Error ? err.message : "扫描本机 Agent 失败");
+    } finally {
+      if (gen === openGenRef.current && seq === agentScanSeqRef.current) {
+        setScanningAgents(false);
+      }
+    }
+  }, []);
+
+  React.useEffect(() => {
+    if (open && step === 2 && safetyMode === "sandbox-plus-handoff" && !agentScanAttempted && !scanningAgents) {
+      void runWizardAgentScan();
+    }
+  }, [open, step, safetyMode, agentScanAttempted, scanningAgents, runWizardAgentScan]);
+
+  function toggleWizardAgent(id: AgentId, detectedPath: string | undefined, checked: boolean) {
+    setHandoffAgents((prev) => {
+      const next: AgentPaths = { ...prev };
+      if (checked && detectedPath) next[id] = detectedPath;
+      else delete next[id];
+      return next;
+    });
+  }
+
+  function selectAllDetectedWizardAgents() {
+    if (!agentScan) return;
+    const next: AgentPaths = { ...handoffAgents };
+    for (const { id } of WIZARD_AGENTS) {
+      const candidate = agentScan.agents[id]?.path;
+      if (agentScan.agents[id]?.found && candidate) {
+        next[id] = candidate;
+      }
+    }
+    setHandoffAgents(next);
   }
 
   async function handleNextStep() {
@@ -251,9 +335,11 @@ export function AddProjectWizardModal({
         port: parsedPort,
         clientPreset,
         safetyMode,
+        handoffAgents: safetyMode === "sandbox-plus-handoff" ? handoffAgents : undefined,
         tunnel,
         publicBaseUrl: tunnel === "external" ? publicBaseUrl.trim() : undefined,
         relayBaseUrl: tunnel === "worker-relay" ? relayBaseUrl.trim() : undefined,
+        relayProxyUrl: tunnel === "worker-relay" ? relayProxyUrl.trim() || undefined : undefined,
         relayConnectorId: tunnel === "worker-relay" ? relayConnectorId.trim() || undefined : undefined,
         relayAuthMode: tunnel === "worker-relay" ? relayAuthMode : undefined,
         relayAdminToken: tunnel === "worker-relay" ? relayAdminToken.trim() || undefined : undefined,
@@ -381,10 +467,13 @@ export function AddProjectWizardModal({
                 autoCorrect="off"
                 autoCapitalize="none"
                 spellCheck={false}
-                placeholder="/Users/you/projects/my-app"
+                placeholder={isWindows ? "C:\\Users\\you\\projects\\my-app" : "/Users/you/projects/my-app"}
                 onChange={(e) => {
                   setProjectRoot(e.target.value);
                   setInspection(null);
+                  setAgentScan(null);
+                  setAgentScanAttempted(false);
+                  setHandoffAgents({});
                   if (error) setError(null);
                 }}
                 onBlur={() => {
@@ -521,6 +610,88 @@ export function AddProjectWizardModal({
               </label>
             );
           })}
+          {safetyMode === "sandbox-plus-handoff" && (
+            <div className="mt-3 space-y-2.5 rounded-md border border-border bg-secondary/40 p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
+                  <Bot className="size-3.5 text-muted-foreground" aria-hidden="true" />
+                  <span>本地 Agent Worker（可选，勾选后启动项目时自动拉起托管 Worker）</span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  {agentScan && WIZARD_AGENTS.some(({ id }) => agentScan.agents[id]?.found) && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="xs"
+                      onClick={selectAllDetectedWizardAgents}
+                    >
+                      全选已检测到
+                    </Button>
+                  )}
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    disabled={scanningAgents}
+                    onClick={() => void runWizardAgentScan()}
+                  >
+                    <RefreshCw className={cn("size-3", scanningAgents && "animate-spin")} aria-hidden="true" />
+                    {scanningAgents ? "扫描中..." : "重新扫描"}
+                  </Button>
+                </div>
+              </div>
+              {agentScanError && (
+                <p className="text-[11px] text-destructive">{agentScanError}</p>
+              )}
+              <div className="space-y-1.5">
+                {WIZARD_AGENTS.map(({ id, label }) => {
+                  const found = agentScan?.agents[id]?.found ?? false;
+                  const detectedPath = agentScan?.agents[id]?.path;
+                  const checked = Boolean(handoffAgents[id]);
+                  return (
+                    <label
+                      key={id}
+                      className={cn(
+                        "flex items-start gap-2.5 rounded-md border px-2.5 py-2 text-xs transition-colors",
+                        found
+                          ? checked
+                            ? "cursor-pointer border-foreground/30 bg-background"
+                            : "cursor-pointer border-border bg-background/60 hover:bg-hover"
+                          : "cursor-not-allowed border-border/60 bg-background/30 opacity-70"
+                      )}
+                    >
+                      <input
+                        type="checkbox"
+                        className="mt-0.5 size-3.5 rounded"
+                        disabled={!found || !detectedPath}
+                        checked={checked}
+                        onChange={(e) => toggleWizardAgent(id, detectedPath, e.target.checked)}
+                      />
+                      <span className="min-w-0 flex-1">
+                        <span className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-medium text-foreground">{label}</span>
+                          <Badge variant={found ? "success" : "outline"}>
+                            {scanningAgents && !agentScan ? "检测中" : found ? "已检测到" : "未检测到"}
+                          </Badge>
+                        </span>
+                        <span
+                          className="mt-0.5 block truncate font-mono text-[11px] text-muted-foreground"
+                          title={detectedPath ?? "未检测到"}
+                        >
+                          {detectedPath ?? "创建后可在「模式配置」中手动选择可执行文件路径"}
+                        </span>
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+              {Object.keys(handoffAgents).length === 0 && (
+                <p className="text-[11px] leading-relaxed text-muted-foreground">
+                  未勾选任何本地 Agent 时不会自动启动托管 Worker（仍可稍后在「模式配置」里启用并重启）。
+                </p>
+              )}
+            </div>
+          )}
           {safetyMode === "workspace-direct-edit" && (
             <div className="space-y-1 text-xs text-muted-foreground">
               <p className="break-all">可写目录 <code>{inspection?.projectRoot ?? projectRoot}</code></p>
@@ -647,6 +818,65 @@ export function AddProjectWizardModal({
                   placeholder="仅用于首次配对，不落盘"
                 />
               </div>
+              <div className="space-y-1.5 sm:col-span-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <Label htmlFor="wizard-relay-proxy">出站代理（可选，留空沿用环境变量）</Label>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="xs"
+                    disabled={detectingProxy}
+                    onClick={async () => {
+                      setDetectingProxy(true);
+                      setProxyDetectHint(null);
+                      try {
+                        const res = await detectLocalProxyApi();
+                        if (res.detected && res.proxyUrl) {
+                          setRelayProxyUrl(res.proxyUrl);
+                          setProxyDetectHint(`已填入 ${res.proxyUrl}`);
+                        } else {
+                          setProxyDetectHint("未检测到已启用的系统代理，可手动输入或留空沿用环境变量。");
+                        }
+                      } catch {
+                        setProxyDetectHint("检测系统代理失败，请手动输入或留空沿用环境变量。");
+                      } finally {
+                        setDetectingProxy(false);
+                      }
+                    }}
+                  >
+                    <Globe className="size-3" aria-hidden="true" />
+                    {detectingProxy ? "检测中..." : "检测系统代理"}
+                  </Button>
+                </div>
+                <div className="relative">
+                  <Input
+                    id="wizard-relay-proxy"
+                    value={relayProxyUrl}
+                    onChange={(e) => {
+                      setRelayProxyUrl(e.target.value);
+                      if (proxyDetectHint) setProxyDetectHint(null);
+                    }}
+                    placeholder="留空沿用环境变量（未配置时直连）；需要代理时填如 http://127.0.0.1:7890 或 http://127.0.0.1:7897"
+                    className={relayProxyUrl ? "pr-8 font-mono text-xs" : "font-mono text-xs"}
+                  />
+                  {relayProxyUrl && (
+                    <button
+                      type="button"
+                      aria-label="清空出站代理"
+                      onClick={() => {
+                        setRelayProxyUrl("");
+                        setProxyDetectHint(null);
+                      }}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 cursor-pointer rounded p-0.5 text-muted-foreground hover:bg-hover hover:text-foreground"
+                    >
+                      <X className="size-3.5" aria-hidden="true" />
+                    </button>
+                  )}
+                </div>
+                {proxyDetectHint && (
+                  <p className="text-[11px] text-muted-foreground">{proxyDetectHint}</p>
+                )}
+              </div>
             </div>
           )}
 
@@ -659,6 +889,15 @@ export function AddProjectWizardModal({
               <span>客户端：<strong className="text-foreground">{presetShortLabel(clientPreset)}</strong></span>
               <span>安全模式：<strong className="text-foreground">{safetyShortLabel(safetyMode)}</strong></span>
               <span>网络方式：<strong className="text-foreground">{tunnelShortLabel(tunnel)}</strong></span>
+              {safetyMode === "sandbox-plus-handoff" && (
+                <span className="col-span-2">
+                  托管 Agent：
+                  <strong className="text-foreground">
+                    {WIZARD_AGENTS.filter(({ id }) => Boolean(handoffAgents[id])).map(({ label }) => label).join("、") ||
+                      "未勾选（可稍后在模式配置启用）"}
+                  </strong>
+                </span>
+              )}
             </div>
           </div>
         </div>

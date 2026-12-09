@@ -10,6 +10,103 @@ export type SafetyMode =
   | "sandbox-plus-handoff"
   | "workspace-direct-edit";
 
+export type AgentId = "agy" | "claude" | "codex";
+export type AgentPaths = Partial<Record<AgentId, string>>;
+export type AgentDiscoverySource = "path" | "npm-global" | "pnpm-global" | "vendor-default";
+export type AgentProtocol = "acp" | "codex-app-server" | "claude-stream-json";
+export type DiscoveredAgent = {
+  id: AgentId;
+  found: boolean;
+  path?: string;
+  source?: AgentDiscoverySource;
+  protocol?: AgentProtocol;
+  candidates: string[];
+};
+export type AgentDiscoveryResult = {
+  agents: Record<AgentId, DiscoveredAgent>;
+  scannedAt: string;
+};
+export type DetectedLocalProxy = {
+  detected: boolean;
+  proxyUrl?: string;
+  source?: "env" | "windows-system" | "macos-system";
+};
+export function detectLocalProxyApi(): Promise<DetectedLocalProxy> {
+  return apiRequest("/api/network/proxy/detect");
+}
+export function scanLocalAgents(projectRoot?: string): Promise<AgentDiscoveryResult> {
+  return apiRequest("/api/handoff/agents/scan", {
+    method: "POST",
+    body: JSON.stringify(projectRoot ? { projectRoot } : {})
+  });
+}
+export type HandoffDecision = "allow" | "deny" | "trust-task" | "revoke";
+export type StudioNotice = { key: string; projectId: string; body: string };
+export type NotificationSummary = { enabled: boolean; pendingCounts: Record<string, number>; events: StudioNotice[] };
+export function notificationSummary(): Promise<NotificationSummary> {
+  return apiRequest("/api/notifications/summary");
+}
+export function setOsNotifications(enabled: boolean): Promise<{ enabled: boolean }> {
+  return apiRequest("/api/notifications/settings", { method: "POST", body: JSON.stringify({ enabled }) });
+}
+export function testOsNotification(): Promise<{ accepted: boolean }> {
+  return apiRequest("/api/notifications/test", { method: "POST" });
+}
+export type HandoffPermission = {
+  id: string;
+  title: string;
+  canTrustTask: boolean;
+  requestedAt?: string;
+  kind?: string;
+  tool?: string;
+  locations?: Array<{ path: string; outside: boolean }>;
+  fields?: Array<{ key: string; value: string }>;
+  diffs?: Array<{ path: string; oldText?: string; newText: string; truncated?: boolean }>;
+};
+export type HandoffTask = {
+  taskId: string;
+  title: string;
+  providerId: string;
+  status: "queued" | "running" | "succeeded" | "failed" | "canceled";
+  createdAt: string;
+  startedAt?: string;
+  finishedAt?: string;
+  canceling?: boolean;
+  grantId?: string;
+  changedFiles?: string[];
+  error?: string;
+  prompt?: string;
+  permission?: HandoffPermission;
+};
+export type UnmanagedQueuedTask = {
+  taskId: string;
+  title: string;
+  createdAt?: string;
+};
+export type HandoffPolicy = { autoAllowWorkspaceEdits: boolean };
+// legacyBackend: the running Studio server predates approval details, policy and local cancel.
+export type HandoffStatus = {
+  online: boolean;
+  policy: HandoffPolicy;
+  tasks: HandoffTask[];
+  unmanagedQueued?: UnmanagedQueuedTask[];
+  legacyBackend?: boolean;
+};
+function handoffUrl(projectId: string, action = ""): string {
+  return `/api/projects/${encodeURIComponent(projectId)}/handoff${action}`;
+}
+export function handoffStatus(projectId: string, decision?: { taskId: string; id: string; decision: HandoffDecision }): Promise<HandoffStatus> {
+  return apiRequest(handoffUrl(projectId), decision ? {
+    method: "POST", body: JSON.stringify(decision)
+  } : {});
+}
+export function cancelHandoffTask(projectId: string, taskId: string): Promise<HandoffStatus> {
+  return apiRequest(handoffUrl(projectId, "/cancel"), { method: "POST", body: JSON.stringify({ taskId }) });
+}
+export function setHandoffPolicy(projectId: string, policy: HandoffPolicy): Promise<HandoffStatus> {
+  return apiRequest(handoffUrl(projectId, "/policy"), { method: "POST", body: JSON.stringify(policy) });
+}
+
 export type TunnelMode = "none" | "cloudflare" | "worker-relay" | "external";
 export type RelayAuthMode = "bearer" | "oauth";
 export type SessionMode = "auto" | "stateful" | "stateless";
@@ -19,6 +116,7 @@ export type ToolResultMode = "text-and-structured" | "summary-only";
 export type SessionInfo = {
   authenticated: boolean;
   defaultProjectRoot: string;
+  platform?: string;
   version: string;
   studioPort: number;
   mcpDefaultPort: number;
@@ -26,6 +124,7 @@ export type SessionInfo = {
 };
 
 export type BridgeConfigSummary = {
+  handoffAgents?: AgentPaths;
   port: number;
   host: string;
   authMode?: "static-bearer" | "relay-jwt";
@@ -45,6 +144,7 @@ export type BridgeConfigSummary = {
   relayEnabled: boolean;
   relayAuthMode?: RelayAuthMode;
   relayBaseUrl?: string;
+  relayProxyUrl?: string;
   relayConnectorId?: string;
 };
 
@@ -137,9 +237,11 @@ export type StudioProject = {
   port: number;
   clientPreset: ClientPreset;
   safetyMode: SafetyMode;
+  handoffAgents?: AgentPaths;
   tunnel: TunnelMode;
   publicBaseUrl?: string;
   relayBaseUrl?: string;
+  relayProxyUrl?: string;
   relayConnectorId?: string;
   relayAuthMode?: RelayAuthMode;
   toolProfile: ToolProfile;
@@ -160,6 +262,7 @@ export type StudioProject = {
 };
 
 export type StartBridgePayload = {
+  handoffAgents?: AgentPaths;
   projectRoot: string;
   clientPreset: ClientPreset;
   safetyMode: SafetyMode;
@@ -167,6 +270,7 @@ export type StartBridgePayload = {
   port?: number;
   publicBaseUrl?: string;
   relayBaseUrl?: string;
+  relayProxyUrl?: string;
   relayConnectorId?: string;
   relayAuthMode?: RelayAuthMode;
   relayAdminToken?: string;
@@ -187,9 +291,11 @@ export type AddProjectPayload = {
   port?: number;
   clientPreset: ClientPreset;
   safetyMode: SafetyMode;
+  handoffAgents?: AgentPaths;
   tunnel: TunnelMode;
   publicBaseUrl?: string;
   relayBaseUrl?: string;
+  relayProxyUrl?: string;
   relayConnectorId?: string;
   relayAuthMode?: RelayAuthMode;
   relayAdminToken?: string;
@@ -293,6 +399,10 @@ export function pickDirectoryApi(): Promise<{ supported: boolean; path?: string;
   return apiRequest("/api/fs/pick-directory", { method: "POST" });
 }
 
+export function pickFileApi(): Promise<{ supported: boolean; path?: string; cancelled?: boolean }> {
+  return apiRequest("/api/fs/pick-file", { method: "POST" });
+}
+
 export function inspectProject(
   projectRoot: string,
   includeSecrets = false
@@ -325,6 +435,7 @@ export function rotateBridgeApi(
   projectRoot: string,
   options?: {
     relayBaseUrl?: string;
+    relayProxyUrl?: string;
     relayAdminToken?: string;
     approveRelayBaseUrl?: boolean;
   }
@@ -334,6 +445,7 @@ export function rotateBridgeApi(
     body: JSON.stringify({
       projectRoot,
       relayBaseUrl: options?.relayBaseUrl || undefined,
+      relayProxyUrl: options?.relayProxyUrl || undefined,
       relayAdminToken: options?.relayAdminToken || undefined,
       approveRelayBaseUrl: options?.approveRelayBaseUrl
     })
@@ -413,6 +525,7 @@ export type RelayStaticOAuthClientCreated = {
 export type RelayOAuthAdminPayload = {
   projectRoot: string;
   relayBaseUrl?: string;
+  relayProxyUrl?: string;
   relayConnectorId?: string;
   relayAdminToken?: string;
   approveRelayBaseUrl?: boolean;

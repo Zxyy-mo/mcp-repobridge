@@ -10,7 +10,7 @@
 
 import { setTimeout as delay } from "node:timers/promises";
 import { WebSocket, type RawData } from "ws";
-import { createProxyWebSocketAgent } from "../net/envProxy.js";
+import { createProxyWebSocketAgent, proxyEnvOverride } from "../net/envProxy.js";
 import {
   KEEPALIVE_PING,
   KEEPALIVE_PONG,
@@ -31,6 +31,7 @@ export const LOCAL_RELAY_AUTH_HEADER = "x-repobridge-local-relay-auth";
 export type RelayRunnerOptions = {
   connectorId: string;
   relayBaseUrl: string;
+  proxyUrl?: string;
   pairingSecret: string;
   localMcpUrl: string;
   localRelaySecret?: string;
@@ -89,7 +90,7 @@ export async function runRelayRunner(options: RelayRunnerOptions): Promise<void>
 
 function connectOnce(url: string, options: RelayRunnerOptions, log: (line: string) => void): Promise<void> {
   return new Promise((resolve, reject) => {
-    const proxyAgent = createProxyWebSocketAgent(url);
+    const proxyAgent = createProxyWebSocketAgent(url, proxyEnvOverride(options.proxyUrl));
     const ws = new WebSocket(url, {
       headers: { Authorization: `Bearer ${options.pairingSecret}` },
       ...(proxyAgent ? { agent: proxyAgent } : {})

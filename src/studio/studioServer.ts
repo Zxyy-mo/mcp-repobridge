@@ -8,8 +8,23 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
 import { WorkspaceEditService } from "../workspaceEdit/service.js";
-import { StructuredToolError } from "../policy/errors.js";
-import { SafetyModeSchema } from "../config/config.js";
+import { PolicyError, StructuredToolError } from "../policy/errors.js";
+import { AgentPathsSchema, SafetyModeSchema } from "../config/config.js";
+import {
+  awaitingLocalApproval,
+  cancelCodexTask,
+  scanCodexTasks,
+  LocalPermissionDecision,
+  readApprovalPolicy,
+  readCodexTask,
+  updateTaskPermission,
+  writeApprovalPolicy,
+  type CodexTask
+} from "../codexHandoff/taskStore.js";
+import { isMissingFile } from "../utils/safeFile.js";
+import { detectLocalSystemProxy } from "../net/envProxy.js";
+import { discoverLocalAgents } from "../codexHandoff/agentDiscovery.js";
+import { listWorkerHeartbeats } from "../codexHandoff/workerHeartbeat.js";
 import {
   DEFAULT_MCP_PORT,
   REPO_ROOT,
@@ -22,6 +37,7 @@ import {
   getRelayConnectorOAuthStatus,
   inspectEnvironment,
   readRecentAuditEntries,
+  readRuntimeConfigIfExists,
   resolveStatePaths,
   restartBridge,
   revokeRelayOAuthGrant,
@@ -43,6 +59,7 @@ import {
   type StudioProjectRecord
 } from "./projectRegistry.js";
 import { secretEquals } from "../utils/secretEquals.js";
+import { TaskNotifications } from "./taskNotifications.js";
 import { readJsonRequestBody, RequestBodyError } from "../server/requestBody.js";
 
 const execFileAsync = promisify(execFile);
@@ -82,7 +99,12 @@ const ProjectRootSchema = z.object({
   includeSecrets: z.boolean().optional()
 });
 
+const ScanAgentsSchema = z.object({
+  projectRoot: z.string().min(1).max(4096).optional()
+});
+
 const BridgeStartRequestSchema = z.object({
+  handoffAgents: AgentPathsSchema.optional(),
   projectRoot: z.string().min(1).max(4096),
   clientPreset: z.enum(["gemini-superassistant", "gemini-devmode", "local-cli", "chatgpt"]).optional(),
   safetyMode: SafetyModeSchema.optional(),
@@ -90,6 +112,7 @@ const BridgeStartRequestSchema = z.object({
   port: z.number().int().min(1).max(65535).optional(),
   publicBaseUrl: z.string().url().optional().or(z.literal("")),
   relayBaseUrl: z.string().url().optional().or(z.literal("")),
+  relayProxyUrl: z.string().max(1024).optional(),
   relayConnectorId: z.string().max(128).optional(),
   relayAuthMode: z.enum(["bearer", "oauth"]).optional(),
   relayAdminToken: z.string().max(512).optional(),
@@ -112,6 +135,7 @@ const BridgeStartRequestSchema = z.object({
 const RotateRequestSchema = z.object({
   projectRoot: z.string().min(1).max(4096),
   relayBaseUrl: z.string().url().optional().or(z.literal("")),
+  relayProxyUrl: z.string().max(1024).optional(),
   relayAdminToken: z.string().max(512).optional(),
   approveRelayBaseUrl: z.boolean().optional()
 });
@@ -127,9 +151,11 @@ const AddProjectSchema = z.object({
   port: z.number().int().min(1).max(65535).optional(),
   clientPreset: z.enum(["gemini-superassistant", "gemini-devmode", "local-cli", "chatgpt"]).optional(),
   safetyMode: SafetyModeSchema.optional(),
+  handoffAgents: AgentPathsSchema.optional(),
   tunnel: z.enum(["none", "local", "external", "cloudflare", "worker-relay"]).optional(),
   publicBaseUrl: z.string().url().optional().or(z.literal("")),
   relayBaseUrl: z.string().url().optional().or(z.literal("")),
+  relayProxyUrl: z.string().max(1024).optional(),
   relayConnectorId: z.string().max(128).optional(),
   relayAuthMode: z.enum(["bearer", "oauth"]).optional(),
   relayAdminToken: z.string().max(512).optional(),
@@ -149,9 +175,11 @@ const UpdateProjectSchema = z.object({
   port: z.number().int().min(1).max(65535).optional(),
   clientPreset: z.enum(["gemini-superassistant", "gemini-devmode", "local-cli", "chatgpt"]).optional(),
   safetyMode: SafetyModeSchema.optional(),
+  handoffAgents: AgentPathsSchema.optional(),
   tunnel: z.enum(["none", "local", "external", "cloudflare", "worker-relay"]).optional(),
   publicBaseUrl: z.string().url().optional().or(z.literal("")),
   relayBaseUrl: z.string().url().optional().or(z.literal("")),
+  relayProxyUrl: z.string().max(1024).optional(),
   relayConnectorId: z.string().max(128).optional(),
   relayAuthMode: z.enum(["bearer", "oauth"]).optional(),
   toolProfile: z.enum(["full", "compact"]).optional(),
@@ -172,6 +200,7 @@ const MultiExportSchema = z.object({
 const RelayOAuthAdminRequestSchema = z.object({
   projectRoot: z.string().min(1).max(4096),
   relayBaseUrl: z.string().url().optional().or(z.literal("")),
+  relayProxyUrl: z.string().max(1024).optional(),
   relayConnectorId: z.string().max(128).optional(),
   relayAdminToken: z.string().max(512).optional(),
   approveRelayBaseUrl: z.boolean().optional()
@@ -218,6 +247,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
     }
   }
   const registry = new StudioProjectRegistry(resolvedRegistryPath);
+  const notifications = new TaskNotifications(registry);
 
   const sessions = new Map<string, number>();
   let failedLoginCount = 0;
@@ -293,6 +323,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
           runtimeEntry: options.runtimeEntry,
           trustedRelayBaseUrls: options.trustedRelayBaseUrls,
           registry,
+          notifications,
           sessions,
           attemptLogin
         });
@@ -331,6 +362,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
     throw new Error("Studio HTTP server did not expose a TCP port");
   }
   boundPort = address.port;
+  await notifications.start();
 
   const url = `http://127.0.0.1:${boundPort}`;
   ticketExpiresAt = Date.now() + STUDIO_LOGIN_TICKET_TTL_MS;
@@ -343,6 +375,7 @@ export async function startStudioServer(options: StudioServerOptions = {}): Prom
     bootstrapToken,
     close: async () => {
       sessions.clear();
+      await notifications.stop();
       await new Promise<void>((resolve, reject) => {
         httpServer.close((error) => {
           if (error) reject(error);
@@ -392,6 +425,7 @@ async function handleApiRequest(context: {
   runtimeEntry?: string;
   trustedRelayBaseUrls?: string[];
   registry: StudioProjectRegistry;
+  notifications: TaskNotifications;
   sessions: Map<string, number>;
   attemptLogin: (res: ServerResponse, validate: () => boolean, invalidStatus: number, invalidMessage: string) => boolean;
 }): Promise<void> {
@@ -429,7 +463,8 @@ async function handleApiRequest(context: {
     sendJson(res, 200, {
       authenticated,
       defaultProjectRoot,
-      version: "0.3.0",
+      platform: process.platform,
+      version: "0.4.0",
       studioPort: boundPort,
       mcpDefaultPort: DEFAULT_MCP_PORT,
       ...(authenticated && configuredTrustedRelayUrls[0]
@@ -469,6 +504,22 @@ async function handleApiRequest(context: {
     return;
   }
 
+  if (pathname === "/api/notifications/settings" && (method === "GET" || method === "POST")) {
+    const settings = method === "GET" ? context.notifications.settings()
+      : await context.notifications.setEnabled((await readApiBody(req, z.object({ enabled: z.boolean() }))).enabled);
+    sendJson(res, 200, settings);
+    return;
+  }
+  if (pathname === "/api/notifications/test" && method === "POST") {
+    context.notifications.test();
+    sendJson(res, 202, { accepted: true });
+    return;
+  }
+  if (pathname === "/api/notifications/summary" && method === "GET") {
+    sendJson(res, 200, context.notifications.summary());
+    return;
+  }
+
   if (pathname === "/api/environment/inspect" && method === "POST") {
     const body = await readApiBody(req, ProjectRootSchema);
     const inspection = await inspectEnvironment(body.projectRoot, { includeSecret: true });
@@ -484,6 +535,19 @@ async function handleApiRequest(context: {
       },
       snippets
     });
+    return;
+  }
+
+  if (pathname === "/api/handoff/agents/scan" && method === "POST") {
+    const body = await readApiBody(req, ScanAgentsSchema);
+    const discovered = await discoverLocalAgents({ projectRoot: body.projectRoot });
+    sendJson(res, 200, discovered);
+    return;
+  }
+
+  if (pathname === "/api/network/proxy/detect" && method === "GET") {
+    const detected = await detectLocalSystemProxy();
+    sendJson(res, 200, detected);
     return;
   }
 
@@ -514,11 +578,13 @@ async function handleApiRequest(context: {
       runtime: runtimeEntry,
       clientPreset: parsed.clientPreset,
       safetyMode: parsed.safetyMode,
+      handoffAgents: parsed.handoffAgents,
       ...safetyOverrides,
       tunnel: parsed.tunnel,
       port: parsed.port,
       publicBaseUrl: parsed.publicBaseUrl || undefined,
       relayBaseUrl: parsed.relayBaseUrl || undefined,
+      ...(parsed.relayProxyUrl !== undefined ? { relayProxyUrl: parsed.relayProxyUrl } : {}),
       relayConnectorId: parsed.relayConnectorId?.trim() || undefined,
       relayAuthMode: parsed.relayAuthMode,
       relayAdminToken: parsed.relayAdminToken?.trim() || undefined,
@@ -552,9 +618,11 @@ async function handleApiRequest(context: {
           port: fullStatus.configSummary?.port ?? parsed.port,
           clientPreset: parsed.clientPreset,
           safetyMode: parsed.safetyMode,
+          ...(parsed.handoffAgents !== undefined ? { handoffAgents: parsed.handoffAgents } : {}),
           tunnel: parsed.tunnel,
           publicBaseUrl: parsed.publicBaseUrl || undefined,
           relayBaseUrl: parsed.relayBaseUrl || undefined,
+          ...(parsed.relayProxyUrl !== undefined ? { relayProxyUrl: parsed.relayProxyUrl } : {}),
           relayConnectorId: fullStatus.relayConnectorId ?? (parsed.relayConnectorId?.trim() || undefined),
           relayAuthMode: fullStatus.relayAuthMode ?? parsed.relayAuthMode,
           toolProfile: fullStatus.configSummary?.toolProfile ?? parsed.toolProfile,
@@ -601,6 +669,7 @@ async function handleApiRequest(context: {
       projectRoot: body.projectRoot,
       runtime: runtimeEntry,
       relayBaseUrl: body.relayBaseUrl || undefined,
+      ...(body.relayProxyUrl !== undefined ? { relayProxyUrl: body.relayProxyUrl } : {}),
       relayAdminToken: body.relayAdminToken?.trim() || undefined,
       trustedRelayBaseUrls: approvedRelayUrls,
       allowInheritedRelayAdminToken: false
@@ -626,6 +695,7 @@ async function handleApiRequest(context: {
     const oauthStatus = await getRelayConnectorOAuthStatus({
       projectRoot: body.projectRoot,
       relayBaseUrl: body.relayBaseUrl || undefined,
+      ...(body.relayProxyUrl !== undefined ? { relayProxyUrl: body.relayProxyUrl } : {}),
       relayConnectorId: body.relayConnectorId?.trim() || undefined,
       relayAdminToken: body.relayAdminToken?.trim() || undefined,
       trustedRelayBaseUrls: approvedRelayUrls,
@@ -644,6 +714,7 @@ async function handleApiRequest(context: {
     const client = await createRelayStaticOAuthClient({
       projectRoot: body.projectRoot,
       relayBaseUrl: body.relayBaseUrl || undefined,
+      ...(body.relayProxyUrl !== undefined ? { relayProxyUrl: body.relayProxyUrl } : {}),
       relayConnectorId: body.relayConnectorId?.trim() || undefined,
       relayAdminToken: body.relayAdminToken?.trim() || undefined,
       trustedRelayBaseUrls: approvedRelayUrls,
@@ -665,6 +736,7 @@ async function handleApiRequest(context: {
     await deleteRelayStaticOAuthClient({
       projectRoot: body.projectRoot,
       relayBaseUrl: body.relayBaseUrl || undefined,
+      ...(body.relayProxyUrl !== undefined ? { relayProxyUrl: body.relayProxyUrl } : {}),
       relayConnectorId: body.relayConnectorId?.trim() || undefined,
       relayAdminToken: body.relayAdminToken?.trim() || undefined,
       trustedRelayBaseUrls: approvedRelayUrls,
@@ -683,6 +755,7 @@ async function handleApiRequest(context: {
     await revokeRelayOAuthGrant({
       projectRoot: body.projectRoot,
       relayBaseUrl: body.relayBaseUrl || undefined,
+      ...(body.relayProxyUrl !== undefined ? { relayProxyUrl: body.relayProxyUrl } : {}),
       relayConnectorId: body.relayConnectorId?.trim() || undefined,
       relayAdminToken: body.relayAdminToken?.trim() || undefined,
       trustedRelayBaseUrls: approvedRelayUrls,
@@ -745,9 +818,11 @@ async function handleApiRequest(context: {
         port: body.port,
         clientPreset: body.clientPreset,
         safetyMode: body.safetyMode,
+        ...(body.handoffAgents !== undefined ? { handoffAgents: body.handoffAgents } : {}),
         tunnel: body.tunnel,
         publicBaseUrl: body.publicBaseUrl || undefined,
         relayBaseUrl: body.relayBaseUrl || undefined,
+        ...(body.relayProxyUrl !== undefined ? { relayProxyUrl: body.relayProxyUrl } : {}),
         relayConnectorId: body.relayConnectorId?.trim() || undefined,
         relayAuthMode: body.relayAuthMode,
         toolProfile: body.toolProfile,
@@ -773,11 +848,13 @@ async function handleApiRequest(context: {
           runtime: runtimeEntry,
           clientPreset: added.clientPreset,
           safetyMode: added.safetyMode,
+          ...(added.handoffAgents !== undefined ? { handoffAgents: added.handoffAgents } : {}),
           ...safetyOverrides,
           tunnel: added.tunnel,
           port: added.port,
           publicBaseUrl: added.publicBaseUrl,
           relayBaseUrl: added.relayBaseUrl,
+          ...(added.relayProxyUrl !== undefined ? { relayProxyUrl: added.relayProxyUrl } : {}),
           relayConnectorId: added.relayConnectorId,
           relayAuthMode: added.relayAuthMode,
           relayAdminToken: body.relayAdminToken?.trim() || undefined,
@@ -811,6 +888,60 @@ async function handleApiRequest(context: {
       project: enriched,
       status: statusForClient(fullStatus, Boolean(body.autoStart)),
       snippets
+    });
+    return;
+  }
+
+  const handoff = /^\/api\/projects\/([A-Za-z0-9_-]+)\/handoff(?:\/(cancel|policy))?$/.exec(pathname);
+  if (handoff && (method === "GET" || method === "POST")) {
+    const project = await registry.findById(handoff[1]);
+    if (!project) throw new StudioHttpError(404, "Project not found");
+    const config = await readRuntimeConfigIfExists(project.projectRoot);
+    if (!config?.codexHandoff.enabled || config.safetyMode !== "sandbox-plus-handoff") throw new StudioHttpError(409, "Handoff is not enabled");
+    const action = handoff[2];
+    if (action && method !== "POST") throw new StudioHttpError(405, "Method not allowed");
+    if (method === "POST") {
+      try {
+        if (action === "policy") {
+          await writeApprovalPolicy(config, await readApiBody(req, z.object({ autoAllowWorkspaceEdits: z.boolean() })));
+        } else if (action === "cancel") {
+          const { taskId } = await readApiBody(req, z.object({ taskId: z.string().max(100) }));
+          await cancelCodexTask(config, taskId, "Canceled in local Studio", { onlyManagedOrQueued: true });
+        } else {
+          const body = await readApiBody(req, z.object({ taskId: z.string().max(100), id: z.uuid(), decision: LocalPermissionDecision }));
+          await updateTaskPermission(config, body.taskId, { id: body.id, decision: body.decision });
+        }
+      } catch (error) {
+        if (isMissingFile(error)) throw new StudioHttpError(404, "Task not found");
+        if (error instanceof PolicyError) throw new StudioHttpError(409, error.message);
+        throw error;
+      }
+    }
+    const [heartbeat, policy] = await Promise.all([
+      listWorkerHeartbeats(config),
+      readApprovalPolicy(config)
+    ]);
+    const active: CodexTask[] = [], recent: CodexTask[] = [], unmanaged: CodexTask[] = [];
+    for await (const task of scanCodexTasks(config)) {
+      if (!task.providerId) {
+        if (task.status === "queued") unmanaged.push(task);
+      } else if (task.status === "queued" || task.status === "running") active.push(task);
+      else recent.push(task);
+    }
+    const newest = (a: CodexTask, b: CodexTask) => b.createdAt.localeCompare(a.createdAt);
+    // Keep the normal list bound while making every approval counted by the sidebar actionable.
+    const visibleActive = active.sort(newest).filter((task, index) =>
+      index < config.codexHandoff.maxTasksListed || awaitingLocalApproval(task));
+    const unmanagedQueued = unmanaged.sort(newest).slice(0, config.codexHandoff.maxTasksListed).map((t) => ({
+      taskId: t.id,
+      title: t.title,
+      createdAt: t.createdAt
+    }));
+    sendJson(res, 200, {
+      online: heartbeat.workers.some(w => w.online && w.managed),
+      policy,
+      tasks: [...visibleActive, ...recent.sort(newest).slice(0, 6)].map(handoffTaskView),
+      unmanagedQueued
     });
     return;
   }
@@ -852,9 +983,11 @@ async function handleApiRequest(context: {
         port: body.port,
         clientPreset: body.clientPreset,
         safetyMode: body.safetyMode,
+        ...(body.handoffAgents !== undefined ? { handoffAgents: body.handoffAgents } : {}),
         tunnel: body.tunnel,
         publicBaseUrl: body.publicBaseUrl,
         relayBaseUrl: body.relayBaseUrl,
+        ...(body.relayProxyUrl !== undefined ? { relayProxyUrl: body.relayProxyUrl } : {}),
         relayConnectorId: body.relayConnectorId,
         relayAuthMode: body.relayAuthMode,
         toolProfile: body.toolProfile,
@@ -891,6 +1024,12 @@ async function handleApiRequest(context: {
 
   if (pathname === "/api/fs/pick-directory" && method === "POST") {
     const picked = await pickDirectoryNatively();
+    sendJson(res, 200, picked);
+    return;
+  }
+
+  if (pathname === "/api/fs/pick-file" && method === "POST") {
+    const picked = await pickFileNatively();
     sendJson(res, 200, picked);
     return;
   }
@@ -1009,36 +1148,211 @@ async function enrichProjectRecord(record: StudioProjectRecord) {
   };
 }
 
-function isNativeFolderPickerSupported(): boolean {
-  if (process.platform === "darwin") return true;
-  if (process.platform === "linux") return commandExists("zenity");
+export function isNativeFolderPickerSupported(platform: NodeJS.Platform = process.platform): boolean {
+  if (platform === "win32" || platform === "darwin") return true;
+  if (platform === "linux") return commandExists("zenity") || commandExists("kdialog");
   return false;
+}
+
+export function normalizePickedPath(raw: string, platform: NodeJS.Platform = process.platform): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (platform === "win32") {
+    if (/^[A-Za-z]:[\\/]?$/.test(trimmed)) return `${trimmed.slice(0, 2)}\\`;
+    return trimmed.replace(/[\\/]+$/, "");
+  }
+  return trimmed.replace(/\/+$/, "") || "/";
+}
+
+export function buildWindowsOpenFileDialogScript(mode: "directory" | "file"): string {
+  const dialogSetup =
+    mode === "directory"
+      ? [
+          "$dlg.Title = '选择要桥接的本地项目文件夹'",
+          "$dlg.Filter = '文件夹|*.__repobridge_folder__'",
+          "$dlg.ValidateNames = $false",
+          "$dlg.CheckFileExists = $false",
+          "$dlg.CheckPathExists = $true",
+          "$dlg.FileName = '选择此文件夹'"
+        ]
+      : [
+          "$dlg.Title = '选择本地 Agent 可执行文件或 JS 入口'",
+          "$dlg.Filter = 'Agent 可执行文件 (*.exe;*.js;*.mjs;*.cjs)|*.exe;*.js;*.mjs;*.cjs|所有文件 (*.*)|*.*'",
+          "$dlg.CheckFileExists = $true",
+          "$dlg.CheckPathExists = $true"
+        ];
+  const extractResult =
+    mode === "directory"
+      ? "$p = $dlg.FileName; if (-not (Test-Path -LiteralPath $p -PathType Container)) { $p = Split-Path -Parent $p }; $script:picked = $p"
+      : "$script:picked = $dlg.FileName";
+
+  return [
+    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8",
+    "Add-Type -AssemblyName System.Windows.Forms",
+    "Add-Type -AssemblyName System.Drawing",
+    "$asm = [System.Windows.Forms.Form].Assembly",
+    "$bf = [System.Reflection.BindingFlags]'Static,Public,NonPublic'",
+    "$unm = $asm.GetType('System.Windows.Forms.UnsafeNativeMethods')",
+    "$snm = $asm.GetType('System.Windows.Forms.SafeNativeMethods')",
+    "$getWin = if ($unm) { $unm.GetMethod('GetWindow', $bf) } else { $null }",
+    "$setFg = if ($unm) { $unm.GetMethod('SetForegroundWindow', $bf) } else { $null }",
+    "$setPos = if ($snm) { $snm.GetMethod('SetWindowPos', $bf) } else { $null }",
+    "$hrTop = [System.Runtime.InteropServices.HandleRef]::new($null, [IntPtr]::new(-1))",
+    "$wa = [System.Windows.Forms.Screen]::FromPoint([System.Windows.Forms.Cursor]::Position).WorkingArea",
+    "$owner = New-Object System.Windows.Forms.Form",
+    "$owner.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None",
+    "$owner.ShowInTaskbar = $false",
+    "$owner.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual",
+    "$owner.Location = New-Object System.Drawing.Point(($wa.Left + [int]($wa.Width / 2)), ($wa.Top + [int]($wa.Height / 2)))",
+    "$owner.Size = New-Object System.Drawing.Size(1, 1)",
+    "$owner.Opacity = 0",
+    "$owner.TopMost = $true",
+    "$dlg = New-Object System.Windows.Forms.OpenFileDialog",
+    ...dialogSetup,
+    "$script:picked = ''",
+    "$script:ticks = 0",
+    "$script:promoted = 0",
+    "$timer = New-Object System.Windows.Forms.Timer",
+    "$timer.Interval = 50",
+    "$timer.Add_Tick({",
+    "  $script:ticks++",
+    "  if ($script:ticks -gt 60 -or -not $getWin -or -not $setPos) { $timer.Stop(); return }",
+    "  try {",
+    "    $oh = $owner.Handle",
+    "    $popup = $getWin.Invoke($null, [object[]]@([System.Runtime.InteropServices.HandleRef]::new($owner, $oh), 6))",
+    "    if ($popup -is [IntPtr] -and $popup -ne [IntPtr]::Zero -and $popup -ne $oh) {",
+    "      $hrPop = [System.Runtime.InteropServices.HandleRef]::new($null, $popup)",
+    "      [void]$setPos.Invoke($null, [object[]]@($hrPop, $hrTop, 0, 0, 0, 0, 0x0043))",
+    "      if ($setFg) { [void]$setFg.Invoke($null, [object[]]@($hrPop)) }",
+    "      $script:promoted++",
+    "      if ($script:promoted -ge 4) { $timer.Stop() }",
+    "    }",
+    "  } catch { $timer.Stop() }",
+    "})",
+    "$owner.Add_Shown({",
+    "  $owner.Activate()",
+    "  try {",
+    "    $hrO = [System.Runtime.InteropServices.HandleRef]::new($owner, $owner.Handle)",
+    "    if ($setPos) { [void]$setPos.Invoke($null, [object[]]@($hrO, $hrTop, 0, 0, 0, 0, 0x0043)) }",
+    "    if ($setFg) { [void]$setFg.Invoke($null, [object[]]@($hrO)) }",
+    "  } catch {}",
+    "  $timer.Start()",
+    "  try {",
+    "    if ($dlg.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {",
+    `      ${extractResult}`,
+    "    }",
+    "  } finally {",
+    "    $timer.Stop()",
+    "    $owner.Close()",
+    "  }",
+    "})",
+    "[void]$owner.ShowDialog()",
+    "if ($script:picked) { [Console]::Out.Write($script:picked) }",
+    "$timer.Dispose()",
+    "$dlg.Dispose()",
+    "$owner.Dispose()"
+  ].join("\n");
+}
+
+async function runWindowsPowerShellDialog(script: string): Promise<{ supported: boolean; path?: string; cancelled?: boolean }> {
+  // Use plain -Command via execFile (never -EncodedCommand, which Windows AV/EDR commonly blocks).
+  const { stdout } = await execFileAsync(
+    "powershell.exe",
+    ["-NoProfile", "-NonInteractive", "-STA", "-Command", script],
+    { timeout: 120000, windowsHide: true, encoding: "utf8" }
+  );
+  const selected = normalizePickedPath(stdout, "win32");
+  return selected ? { supported: true, path: selected } : { supported: true, cancelled: true };
+}
+
+export function isNativePickerCancelError(error: unknown, platform: NodeJS.Platform = process.platform): boolean {
+  if (platform === "linux" && typeof error === "object" && error !== null && (error as { code?: unknown }).code === 1) {
+    return true;
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  return /User canceled|-128|code 1\b/i.test(message);
 }
 
 async function pickDirectoryNatively(): Promise<{ supported: boolean; path?: string; cancelled?: boolean }> {
   try {
+    if (process.platform === "win32") {
+      // OpenFileDialog with ValidateNames=$false renders the modern Explorer picker
+      // (with address bar and Quick Access) on Windows 10/11 PowerShell 5.1.
+      return await runWindowsPowerShellDialog(buildWindowsOpenFileDialogScript("directory"));
+    }
     if (process.platform === "darwin") {
       const { stdout } = await execFileAsync(
         "osascript",
-        ["-e", 'POSIX path of (choose folder with prompt "选择要桥接的本地项目文件夹")'],
+        ["-e", "activate", "-e", 'POSIX path of (choose folder with prompt "选择要桥接的本地项目文件夹")'],
         { timeout: 120000 }
       );
-      const selected = stdout.trim().replace(/\/+$/, "") || "/";
-      return { supported: true, path: selected };
+      return { supported: true, path: normalizePickedPath(stdout, "darwin") };
     }
-    if (process.platform === "linux" && commandExists("zenity")) {
-      const { stdout } = await execFileAsync(
-        "zenity",
-        ["--file-selection", "--directory", "--title=选择要桥接的本地项目文件夹"],
-        { timeout: 120000 }
-      );
-      const selected = stdout.trim();
-      return selected ? { supported: true, path: selected } : { supported: true, cancelled: true };
+    if (process.platform === "linux") {
+      if (commandExists("zenity")) {
+        const { stdout } = await execFileAsync(
+          "zenity",
+          ["--file-selection", "--directory", "--title=选择要桥接的本地项目文件夹"],
+          { timeout: 120000 }
+        );
+        const selected = normalizePickedPath(stdout, "linux");
+        return selected ? { supported: true, path: selected } : { supported: true, cancelled: true };
+      }
+      if (commandExists("kdialog")) {
+        const { stdout } = await execFileAsync(
+          "kdialog",
+          ["--getexistingdirectory", "--title", "选择要桥接的本地项目文件夹"],
+          { timeout: 120000 }
+        );
+        const selected = normalizePickedPath(stdout, "linux");
+        return selected ? { supported: true, path: selected } : { supported: true, cancelled: true };
+      }
     }
     return { supported: false };
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    if (/User canceled|-128|code 1\b/i.test(message)) {
+    if (isNativePickerCancelError(error)) {
+      return { supported: true, cancelled: true };
+    }
+    return { supported: false };
+  }
+}
+
+async function pickFileNatively(): Promise<{ supported: boolean; path?: string; cancelled?: boolean }> {
+  try {
+    if (process.platform === "win32") {
+      return await runWindowsPowerShellDialog(buildWindowsOpenFileDialogScript("file"));
+    }
+    if (process.platform === "darwin") {
+      const { stdout } = await execFileAsync(
+        "osascript",
+        ["-e", "activate", "-e", 'POSIX path of (choose file with prompt "选择本地 Agent 可执行文件或 JS 入口")'],
+        { timeout: 120000 }
+      );
+      return { supported: true, path: normalizePickedPath(stdout, "darwin") };
+    }
+    if (process.platform === "linux") {
+      if (commandExists("zenity")) {
+        const { stdout } = await execFileAsync(
+          "zenity",
+          ["--file-selection", "--title=选择本地 Agent 可执行文件或 JS 入口"],
+          { timeout: 120000 }
+        );
+        const selected = normalizePickedPath(stdout, "linux");
+        return selected ? { supported: true, path: selected } : { supported: true, cancelled: true };
+      }
+      if (commandExists("kdialog")) {
+        const { stdout } = await execFileAsync(
+          "kdialog",
+          ["--getopenfilename", "--title", "选择本地 Agent 可执行文件或 JS 入口"],
+          { timeout: 120000 }
+        );
+        const selected = normalizePickedPath(stdout, "linux");
+        return selected ? { supported: true, path: selected } : { supported: true, cancelled: true };
+      }
+    }
+    return { supported: false };
+  } catch (error) {
+    if (isNativePickerCancelError(error)) {
       return { supported: true, cancelled: true };
     }
     return { supported: false };
@@ -1209,6 +1523,28 @@ function statusForClient<
 
 function sha256Hex(value: string): string {
   return createHash("sha256").update(value).digest("hex");
+}
+
+// Local Studio view of a managed task. Only a pending request carries its details and the original prompt.
+function handoffTaskView(t: CodexTask) {
+  const pending = t.permission && !t.permission.decision ? t.permission : undefined;
+  const error =
+    t.status === "failed" && t.result?.stderrTail?.trim()
+      ? t.result.stderrTail.trim().slice(0, 500)
+      : undefined;
+  const preexisting = new Set(t.result?.preexistingChanges ?? []);
+  const changedFiles = t.result?.changedFiles.filter((file) => !preexisting.has(file)).slice(0, 20);
+  return {
+    taskId: t.id, title: t.title, providerId: t.providerId, status: t.status, createdAt: t.createdAt,
+    startedAt: t.worker?.startedAt, finishedAt: t.result?.finishedAt, canceling: t.status === "running" && !!t.cancellation,
+    grantId: t.permissionGrant?.id, changedFiles,
+    ...(error ? { error } : {}),
+    prompt: pending ? t.prompt : undefined,
+    permission: pending && {
+      id: pending.id, title: pending.title, canTrustTask: !!pending.sessionScope, requestedAt: pending.requestedAt,
+      kind: pending.kind, tool: pending.tool, locations: pending.locations, fields: pending.fields, diffs: pending.diffs
+    }
+  };
 }
 
 async function readApiBody<T>(req: IncomingMessage, schema: z.ZodType<T>): Promise<T> {

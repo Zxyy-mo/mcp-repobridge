@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
-import type { RuntimeConfig } from "../config/config.js";
+import { AgentIdSchema, type AgentId, type RuntimeConfig } from "../config/config.js";
 import { PolicyError } from "../policy/errors.js";
 import { assertNotSecretLike, resolveWorkspacePath } from "../policy/pathPolicy.js";
 import { acquireProcessLock } from "../utils/processLock.js";
@@ -11,6 +11,7 @@ import { isMissingFile, openRegularFile, readBoundedFile } from "../utils/safeFi
 import { projectServiceStatePath } from "../utils/serviceState.js";
 import { captureGitWorkspaceState, sha256File } from "../utils/workspaceRevision.js";
 import { ensurePrivateHandoffDirectory, readPrivateStateFile, writePrivateStateFile } from "./privateState.js";
+import { publicPermissionKind } from "./permissionDetails.js";
 
 export const CODEX_TASK_STATUSES = ["queued", "running", "succeeded", "failed", "canceled"] as const;
 export type CodexTaskStatus = typeof CODEX_TASK_STATUSES[number];
@@ -23,12 +24,17 @@ type FinishedCodexTask = CodexTask & {
   result: NonNullable<CodexTask["result"]>;
 };
 
-export type CodexTaskView = Omit<CodexTask, "prompt" | "claimId"> & {
+export type CodexTaskView = Omit<CodexTask, "prompt" | "claimId" | "permission" | "permissionGrant"> & {
   promptPreview: string;
   prompt?: string;
+  awaitingLocalApproval?: { since?: string; kind?: string };
 };
 
+export type ApprovalPolicy = { autoAllowWorkspaceEdits: boolean };
+
 export type CreateCodexTaskInput = {
+  providerId?: AgentId;
+  idempotencyProviderId?: AgentId;
   title: string;
   prompt: string;
   acceptanceCriteria?: string[];
@@ -59,7 +65,22 @@ const RelativeWorkspaceFile = z.string().refine((file) =>
 const TaskEnvelopeSchema = z.object({
   workspaceId: z.string().regex(SHA256_PATTERN),
   task: z.object({
-    schemaVersion: z.literal(1),
+    schemaVersion: z.union([z.literal(1), z.literal(2)]),
+    providerId: AgentIdSchema.optional(),
+    providerRevision: z.string().regex(SHA256_PATTERN).optional(),
+    permission: z.object({
+      id: z.uuid(), title: z.string().max(500), sessionScope: z.uuid().optional(),
+      decision: z.enum(["allow", "deny"]).optional(),
+      requestedAt: z.iso.datetime().optional(),
+      kind: z.string().max(40).optional(),
+      tool: z.string().max(120).optional(),
+      locations: z.array(z.object({ path: z.string().max(4096), outside: z.boolean() })).max(20).optional(),
+      fields: z.array(z.object({ key: z.string().max(80), value: z.string().max(4001) })).max(12).optional(),
+      diffs: z.array(z.object({
+        path: z.string().max(4096), oldText: z.string().max(8001).optional(), newText: z.string().max(8001), truncated: z.boolean().optional()
+      })).max(3).optional()
+    }).optional(),
+    permissionGrant: z.object({ id: z.uuid(), sessionScope: z.uuid() }).optional(),
     id: z.string().regex(TASK_ID_PATTERN),
     status: z.enum(CODEX_TASK_STATUSES),
     title: z.string().min(1),
@@ -118,6 +139,7 @@ const TaskEnvelopeSchema = z.object({
     }).optional()
   })
 });
+const ApprovalPolicySchema = z.object({ schemaVersion: z.literal(1), autoAllowWorkspaceEdits: z.boolean() });
 const IdempotencyRecordSchema = z.object({
   taskId: z.string().regex(TASK_ID_PATTERN),
   requestDigest: z.string().regex(SHA256_PATTERN)
@@ -150,6 +172,8 @@ async function createCodexTaskUnlocked(
   input: CreateCodexTaskInput
 ): Promise<{ task: CodexTask; reused: boolean }> {
   ensureHandoffEnabled(config);
+  const providerPath = input.providerId && config.codexHandoff.agents?.[input.providerId];
+  if (input.providerId && (!providerPath || config.safetyMode !== "sandbox-plus-handoff")) throw new PolicyError("Agent is not enabled for this project");
   const title = input.title.trim();
   const prompt = input.prompt.trim();
   if (!title) throw new PolicyError("Codex task title cannot be empty");
@@ -168,6 +192,7 @@ async function createCodexTaskUnlocked(
   const relevantFiles = await normalizeRelevantFiles(config, input.relevantFiles ?? []);
   const idempotencyKey = normalizeIdempotencyKey(input.idempotencyKey);
   const requestDigest = createHash("sha256").update(JSON.stringify({
+    providerId: "idempotencyProviderId" in input ? input.idempotencyProviderId : input.providerId,
     title,
     prompt,
     acceptanceCriteria,
@@ -191,7 +216,9 @@ async function createCodexTaskUnlocked(
   })));
   const now = new Date().toISOString();
   const task: CodexTask = {
-    schemaVersion: 1,
+    schemaVersion: input.providerId ? 2 : 1,
+    providerId: input.providerId,
+    providerRevision: providerPath ? workspaceId(providerPath) : undefined,
     id: makeTaskId(),
     status: "queued",
     title,
@@ -220,34 +247,40 @@ async function createCodexTaskUnlocked(
 
 export async function listCodexTasks(
   config: RuntimeConfig,
-  input: { status?: CodexTaskStatus; limit?: number } = {}
+  input: { status?: CodexTaskStatus; limit?: number; managed?: boolean } = {}
 ): Promise<CodexTask[]> {
+  const tasks: CodexTask[] = [];
+  for await (const task of scanCodexTasks(config)) {
+    if (input.status && task.status !== input.status) continue;
+    if (input.managed !== undefined && Boolean(task.providerId) !== input.managed) continue;
+    tasks.push(task);
+  }
+  const limit = Math.min(input.limit ?? config.codexHandoff.maxTasksListed, config.codexHandoff.maxTasksListed);
+  return tasks.sort((left, right) => right.createdAt.localeCompare(left.createdAt)).slice(0, limit);
+}
+
+// Studio must see pending tasks beyond the public list limit. Avoid reopening immutable finished records each poll.
+export async function* scanCodexTasks(config: RuntimeConfig, skipIds?: ReadonlySet<string>): AsyncGenerator<CodexTask> {
   ensureHandoffEnabled(config);
   const { tasksDir, workspaceRoot } = await ensureQueuePaths(config);
   let entries: string[];
   try {
     entries = await fs.readdir(tasksDir);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
     throw error;
   }
-  const tasks: CodexTask[] = [];
   for (const entry of entries) {
     if (!entry.endsWith(".json")) continue;
     const taskId = entry.slice(0, -5);
-    if (!TASK_ID_PATTERN.test(taskId)) continue;
+    if (!TASK_ID_PATTERN.test(taskId) || skipIds?.has(taskId)) continue;
     try {
-      tasks.push(await readTaskFile(config, workspaceRoot, tasksDir, taskId));
+      yield await readTaskFile(config, workspaceRoot, tasksDir, taskId);
     } catch (error) {
       if (!(error instanceof PolicyError) && !isMissingFile(error)) throw error;
       // An invalid record must not be claimable or block other queued work.
     }
   }
-  const limit = Math.min(input.limit ?? config.codexHandoff.maxTasksListed, config.codexHandoff.maxTasksListed);
-  return tasks
-    .filter((task) => !input.status || task.status === input.status)
-    .sort((left, right) => right.createdAt.localeCompare(left.createdAt))
-    .slice(0, limit);
 }
 
 export async function readCodexTask(config: RuntimeConfig, taskId: string): Promise<CodexTask> {
@@ -257,15 +290,25 @@ export async function readCodexTask(config: RuntimeConfig, taskId: string): Prom
   return readTaskFile(config, workspaceRoot, tasksDir, taskId);
 }
 
-export async function cancelCodexTask(config: RuntimeConfig, taskId: string, reason?: string): Promise<CodexTask> {
+export async function cancelCodexTask(
+  config: RuntimeConfig,
+  taskId: string,
+  reason?: string,
+  options: { onlyManagedOrQueued?: boolean } = {}
+): Promise<CodexTask> {
   assertValidTaskId(taskId);
   return withTaskTransition(config, async () => {
     const task = await readCodexTask(config, taskId);
+    if (options.onlyManagedOrQueued && !task.providerId && task.status !== "queued" && task.status !== "canceled") {
+      throw new PolicyError("Only local agent tasks or queued unmanaged tasks can be canceled here");
+    }
     if (TERMINAL_STATUSES.has(task.status) || task.cancellation) return task;
     const now = new Date().toISOString();
     const updated: CodexTask = {
       ...task,
       status: task.status === "running" ? "running" : "canceled",
+      permission: undefined,
+      permissionGrant: undefined,
       updatedAt: now,
       cancellation: {
         requestedAt: now,
@@ -279,28 +322,30 @@ export async function cancelCodexTask(config: RuntimeConfig, taskId: string, rea
 
 export async function claimNextCodexTask(
   config: RuntimeConfig,
-  worker: { workerId: string; pid?: number }
+  worker: { workerId: string; pid?: number; managed?: boolean }
 ): Promise<ClaimedCodexTask | undefined> {
   ensureHandoffEnabled(config);
-  const tasks = await listCodexTasks(config, { status: "queued", limit: config.codexHandoff.maxTasksListed });
+  const tasks = await listCodexTasks(config, { status: "queued", limit: config.codexHandoff.maxTasksListed, managed: !!worker.managed });
   if (tasks.length === 0) return undefined;
   return withTaskTransition(config, async () => {
     for (const task of tasks.reverse()) {
       const latest = await readCodexTask(config, task.id);
-      if (latest.status !== "queued") continue;
+      if (latest.status !== "queued" || Boolean(latest.providerId) !== !!worker.managed) continue;
       const now = new Date().toISOString();
       const running: ClaimedCodexTask = {
         ...latest,
         status: "running",
         attempts: latest.attempts + 1,
         claimId: randomUUID(),
+        permission: undefined,
+        permissionGrant: undefined,
         updatedAt: now,
         worker: {
           workerId: worker.workerId,
           pid: worker.pid,
           startedAt: now,
-          command: config.codexHandoff.codexCommand,
-          args: config.codexHandoff.codexArgs
+          command: latest.providerId ?? config.codexHandoff.codexCommand,
+          args: latest.providerId ? [] : config.codexHandoff.codexArgs
         }
       };
       await writeTask(config, running);
@@ -324,11 +369,82 @@ export async function finishCodexTask(
     const finished: FinishedCodexTask = {
       ...task,
       status: canceled ? "canceled" : result.exitCode === 0 && !result.timedOut ? "succeeded" : "failed",
+      permission: undefined,
+      permissionGrant: undefined,
       updatedAt: new Date().toISOString(),
       result
     };
     await writeTask(config, finished);
     return finished;
+  });
+}
+
+export async function reconcileExitedManagedWorkerTasks(
+  config: RuntimeConfig,
+  worker: { workerId: string; pid?: number; exitCode: number | null; signal: NodeJS.Signals | null; reason?: string }
+): Promise<FinishedCodexTask[]> {
+  if (!config.codexHandoff.enabled) return [];
+  const runningTasks = await listCodexTasks(config, {
+    status: "running",
+    limit: config.codexHandoff.maxTasksListed,
+    managed: true
+  });
+  const candidates = runningTasks.filter(
+    (task) =>
+      Boolean(task.providerId) &&
+      task.worker?.workerId === worker.workerId &&
+      (worker.pid === undefined || task.worker?.pid === worker.pid)
+  );
+  if (candidates.length === 0) return [];
+
+  const gitState = await captureGitWorkspaceState(config.workspace.root).catch(() => undefined);
+  const validSignal =
+    worker.signal && Object.hasOwn(os.constants.signals, worker.signal) ? worker.signal : null;
+  const fallbackReason =
+    worker.reason ??
+    (validSignal
+      ? `Managed worker terminated by ${validSignal} before finishing the task.`
+      : `Managed worker exited unexpectedly (code ${worker.exitCode ?? "unknown"}) before finishing the task.`);
+
+  return withTaskTransition(config, async () => {
+    const finalized: FinishedCodexTask[] = [];
+    for (const candidate of candidates) {
+      const latest = await readCodexTask(config, candidate.id);
+      if (
+        latest.status !== "running" ||
+        !latest.providerId ||
+        latest.worker?.workerId !== worker.workerId ||
+        (worker.pid !== undefined && latest.worker?.pid !== worker.pid)
+      ) {
+        continue;
+      }
+      const now = new Date().toISOString();
+      const canceled = Boolean(latest.cancellation);
+      const finished: FinishedCodexTask = {
+        ...latest,
+        status: canceled ? "canceled" : "failed",
+        permission: undefined,
+        permissionGrant: undefined,
+        updatedAt: now,
+        result: {
+          finishedAt: now,
+          exitCode: worker.exitCode ?? (canceled ? null : 1),
+          signal: validSignal,
+          timedOut: false,
+          truncated: false,
+          canceled,
+          stdoutTail: "",
+          stderrTail: fallbackReason,
+          logPath: `logs/${latest.id}.log`,
+          changedFiles: gitState?.changes ?? [],
+          preexistingChanges: latest.baseline.workspaceChanges,
+          diffStat: gitState?.diffStat
+        }
+      };
+      await writeTask(config, finished);
+      finalized.push(finished);
+    }
+    return finalized;
   });
 }
 
@@ -340,6 +456,56 @@ async function withTaskTransition<T>(config: RuntimeConfig, transition: () => Pr
   } finally {
     release();
   }
+}
+
+export const LocalPermissionDecision = z.enum(["allow", "deny", "trust-task", "revoke"]);
+
+export async function updateTaskPermission(config: RuntimeConfig, taskId: string, request:
+  { claimId: string; permission?: NonNullable<CodexTask["permission"]> } |
+  { id: string; decision: z.infer<typeof LocalPermissionDecision> }): Promise<"auto-allowed" | undefined> {
+  return withTaskTransition(config, async () => {
+    const task = await readCodexTask(config, taskId);
+    if (!task.providerId || task.status !== "running" || task.cancellation) throw new PolicyError("Task is not awaiting approval");
+    if ("claimId" in request) {
+      if (task.claimId !== request.claimId) throw new PolicyError("Worker claim expired");
+      // Serialize each use of the grant with local revocation and task cancellation.
+      if (request.permission?.sessionScope && task.permissionGrant?.sessionScope === request.permission.sessionScope) {
+        return "auto-allowed";
+      }
+      task.permission = request.permission;
+    } else if (request.decision === "revoke") {
+      if (task.permissionGrant?.id !== request.id) throw new PolicyError("Task approval expired");
+      task.permissionGrant = undefined;
+    } else {
+      if (task.permission?.id !== request.id || task.permission.decision) throw new PolicyError("Permission request expired");
+      if (request.decision === "trust-task") {
+        if (!task.permission.sessionScope) throw new PolicyError("This worker only supports one-time approval");
+        task.permissionGrant = { id: request.id, sessionScope: task.permission.sessionScope };
+        task.permission.decision = "allow";
+      } else {
+        task.permission.decision = request.decision;
+      }
+    }
+    await writeTask(config, task);
+    return undefined;
+  });
+}
+
+// Local-only policy written by Studio. A missing or invalid file keeps the default: ask.
+export async function readApprovalPolicy(config: RuntimeConfig): Promise<ApprovalPolicy> {
+  const { queueRoot } = await ensureQueuePaths(config);
+  try {
+    const parsed = ApprovalPolicySchema.parse(JSON.parse(await readPrivateStateFile(path.join(queueRoot, "approval-policy.json"), 4096)));
+    return { autoAllowWorkspaceEdits: parsed.autoAllowWorkspaceEdits };
+  } catch {
+    return { autoAllowWorkspaceEdits: false };
+  }
+}
+
+export async function writeApprovalPolicy(config: RuntimeConfig, policy: ApprovalPolicy): Promise<void> {
+  const { queueRoot } = await ensureQueuePaths(config);
+  await writePrivateStateFile(path.join(queueRoot, "approval-policy.json"),
+    `${JSON.stringify({ schemaVersion: 1, autoAllowWorkspaceEdits: policy.autoAllowWorkspaceEdits })}\n`);
 }
 
 export async function writeCodexTaskLog(config: RuntimeConfig, taskId: string, content: string): Promise<string> {
@@ -399,12 +565,20 @@ export async function tailCodexTaskLog(
   }
 }
 
+export function awaitingLocalApproval(task: CodexTask): CodexTaskView["awaitingLocalApproval"] {
+  const p = task.permission;
+  return task.status === "running" && p && !p.decision ? { since: p.requestedAt, kind: publicPermissionKind(p.kind) } : undefined;
+}
+
 export function taskToView(task: CodexTask, options: { includePrompt?: boolean } = {}): CodexTaskView {
   const promptPreview = task.prompt.length > 500 ? `${task.prompt.slice(0, 500)}...` : task.prompt;
-  const { claimId: _claimId, ...taskFields } = task;
+  const { claimId: _claimId, permission: _localPermission, permissionGrant: _localGrant, ...taskFields } = task;
+  const approval = awaitingLocalApproval(task);
   const view: CodexTaskView = {
     ...taskFields,
-    promptPreview
+    promptPreview,
+    // Tell the MCP client that a local decision is pending without revealing the request details.
+    ...(approval ? { awaitingLocalApproval: approval } : {})
   };
   if (!options.includePrompt) {
     delete view.prompt;
@@ -504,7 +678,9 @@ async function readTaskFile(
   try {
     const content = await readPrivateStateFile(path.join(tasksDir, `${taskId}.json`), maxTaskRecordBytes(config));
     const record = TaskEnvelopeSchema.parse(JSON.parse(content));
-    if (record.workspaceId !== workspaceId(workspaceRoot) || record.task.id !== taskId) {
+    if (record.workspaceId !== workspaceId(workspaceRoot) || record.task.id !== taskId ||
+        (record.task.schemaVersion === 2) !== Boolean(record.task.providerId && record.task.providerRevision) ||
+        (record.task.schemaVersion === 1 && (record.task.providerId || record.task.providerRevision))) {
       throw new PolicyError("Codex task record does not match this workspace and task id");
     }
     return record.task;

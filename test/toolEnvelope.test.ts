@@ -3,6 +3,22 @@ import { PolicyError, StructuredToolError } from "../src/policy/errors.js";
 import { safeToolCall, type ToolEnvelope } from "../src/server/toolEnvelope.js";
 
 describe("tool envelope", () => {
+  it("shows the pending stage and idle follow-up in summary-only handoff responses", async () => {
+    const taskId = "handoff-test", since = "2026-09-20T01:02:03.000Z";
+    const nextAction = { tool: "codex_task_status", arguments: { taskId }, reason: "Wait for the user to respond in Studio." };
+    const task = { id: taskId, status: "running", awaitingLocalApproval: { kind: "execute", since } };
+    const status = await safeToolCall("codex_task_status", async () => ({ task, nextAction }));
+    expect(status.content[0]).toEqual({ type: "text", text: expect.stringContaining(`(execute) since ${since}`) });
+    const tail = await safeToolCall("codex_task_tail", async () => ({ taskId, status: "running",
+      nextAction: { ...nextAction, reason: "Wait 10 seconds." } }));
+    expect(tail.content[0]).toEqual({ type: "text", text: `Task ${taskId} is running. Wait 10 seconds.` });
+    const reason = "Task timed out while waiting for local approval in Studio (execute, waited 20s)";
+    const failed = await safeToolCall("codex_task_status", async () => ({
+      task: { id: taskId, providerId: "claude", status: "failed", result: { stderrTail: reason } }
+    }));
+    expect(failed.content[0]).toEqual({ type: "text", text: expect.stringContaining(reason) });
+  });
+
   it("returns compact text with structured success data", async () => {
     const result = await safeToolCall("read_file", async () => ({
       path: "src/index.ts",

@@ -130,6 +130,22 @@ describe("file tools", () => {
     expect(grep.matches.map((match) => match.path)).toEqual(["src/config/app.ts"]);
   });
 
+  it("hides Wrangler local credentials and state from reads, listings and searches", async () => {
+    const root = await makeWorkspace();
+    const config = testConfig(root, { audit: { enabled: false } });
+    await fs.mkdir(path.join(root, ".Wrangler"));
+    const secrets = [".dev.vars", ".DEV.VARS.preview", ".Wrangler/state"];
+    for (const file of secrets) {
+      await fs.writeFile(path.join(root, file), "private marker");
+      await expect(readFileTool(config, { path: file })).rejects.toThrow(/Secret-like/);
+    }
+    await fs.writeFile(path.join(root, ".dev.varsity"), "public marker");
+    expect((await listDirectoryTool(config, { path: "." })).entries.map(entry => entry.name)).toEqual([".dev.varsity"]);
+    expect((await findFilesTool(config, { pattern: "**/*" })).results.map(entry => entry.path)).toEqual([".dev.varsity"]);
+    expect((await grepFilesTool(config, { pattern: "private marker" })).matches).toEqual([]);
+    await expect(grepFilesTool(config, { pattern: "private marker", path: ".Wrangler" })).rejects.toThrow(/Secret-like/);
+  });
+
   it("skips directory and file symlinks while searching", async () => {
     const root = await makeWorkspace();
     const other = await makeWorkspace();

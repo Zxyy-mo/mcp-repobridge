@@ -1,4 +1,14 @@
 import type { RuntimeConfig } from "../src/config/config.js";
+import fs from "node:fs/promises";
+import path from "node:path";
+import os from "node:os";
+import { ensureSafeDirectory } from "../src/utils/safeFile.js";
+
+export async function privateFixture(prefix: string) {
+  const base = process.platform === "win32" ? path.join(os.homedir(), ".mcp-repobridge", "test-fixtures") : await fs.realpath(os.tmpdir());
+  if (process.platform === "win32") await ensureSafeDirectory(base, { privateOwner: true });
+  return fs.mkdtemp(path.join(base, prefix));
+}
 
 export const e2eSandboxImageOverride = process.env.REPOBRIDGE_TEST_SANDBOX_IMAGE?.trim();
 export const e2eSandboxImage = e2eSandboxImageOverride || "secure-mcp-sandbox:latest";

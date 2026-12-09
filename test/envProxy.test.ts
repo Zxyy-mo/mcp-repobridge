@@ -1,3 +1,4 @@
+import fs from "node:fs/promises";
 import http from "node:http";
 import { once } from "node:events";
 import { afterEach, describe, expect, it } from "vitest";
@@ -5,16 +6,31 @@ import { readBoundedResponseBytes } from "../src/net/boundedResponse.js";
 import {
   createProxyWebSocketAgent,
   formatNetworkError,
+  normalizeRelayProxyUrl,
+  parseWindowsProxyServer,
   proxyAwareFetch,
+  proxyEnvOverride,
   resolveEnvProxyUrl,
   shouldBypassProxy
 } from "../src/net/envProxy.js";
+import { startStudioServer, type RunningStudioServer } from "../src/studio/studioServer.js";
+import { privateFixture } from "./helpers.js";
 
 describe("envProxy", () => {
   const servers: http.Server[] = [];
+  const tempDirs: string[] = [];
+  let studio: RunningStudioServer | undefined;
   const savedEnv = { ...process.env };
 
   afterEach(async () => {
+    if (studio) {
+      await studio.close().catch(() => undefined);
+      studio = undefined;
+    }
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop()!;
+      await fs.rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    }
     for (const key of ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"]) {
       if (savedEnv[key] === undefined) delete process.env[key];
       else process.env[key] = savedEnv[key];
@@ -127,5 +143,97 @@ describe("envProxy", () => {
     });
     await expect(readBoundedResponseBytes(new Response(body), 4)).rejects.toThrow("4 byte limit");
     expect(canceled).toBe(true);
+  });
+
+  it("normalizes explicit proxy URLs, parses Windows proxy strings, and overrides fetch env per call", async () => {
+    expect(normalizeRelayProxyUrl("127.0.0.1:7890")).toBe("http://127.0.0.1:7890");
+    expect(normalizeRelayProxyUrl("http://127.0.0.1:7897/")).toBe("http://127.0.0.1:7897");
+    expect(normalizeRelayProxyUrl("https://proxy.example.com:8443")).toBe("https://proxy.example.com:8443");
+    expect(() => normalizeRelayProxyUrl("socks5://127.0.0.1:7890")).toThrow(/Unsupported proxy protocol/);
+    expect(() => normalizeRelayProxyUrl("http://127.0.0.1:7890/path")).toThrow(/must not contain a path/);
+
+    expect(parseWindowsProxyServer("127.0.0.1:7890")).toBe("http://127.0.0.1:7890");
+    expect(parseWindowsProxyServer("http=127.0.0.1:7890;https=127.0.0.1:7897")).toBe("http://127.0.0.1:7897");
+    expect(parseWindowsProxyServer("   ")).toBeUndefined();
+
+    const baseEnv = { EXISTING: "1" };
+    expect(proxyEnvOverride(undefined, baseEnv)).toBe(baseEnv);
+    expect(proxyEnvOverride("   ", baseEnv)).toBe(baseEnv);
+    expect(proxyEnvOverride("127.0.0.1:7897", baseEnv)).toMatchObject({
+      EXISTING: "1",
+      HTTP_PROXY: "http://127.0.0.1:7897",
+      HTTPS_PROXY: "http://127.0.0.1:7897"
+    });
+
+    const proxyServer = http.createServer((req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ viaExplicitOverride: req.url }));
+    });
+    servers.push(proxyServer);
+    await new Promise<void>((resolve) => proxyServer.listen(0, "127.0.0.1", () => resolve()));
+    const addr = proxyServer.address() as { port: number };
+
+    delete process.env.HTTP_PROXY;
+    delete process.env.http_proxy;
+    delete process.env.HTTPS_PROXY;
+    delete process.env.https_proxy;
+    delete process.env.ALL_PROXY;
+    delete process.env.all_proxy;
+
+    const response = await proxyAwareFetch(
+      "http://relay.example.invalid/admin/connectors/demo",
+      { method: "GET", redirect: "manual" },
+      proxyEnvOverride(`http://127.0.0.1:${addr.port}`, {})
+    );
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ viaExplicitOverride: "http://relay.example.invalid/admin/connectors/demo" });
+  });
+
+  it("exposes authenticated proxy detection and persists/clears per-project relayProxyUrl in Studio", async () => {
+    const projectDir = await privateFixture("repobridge-proxy-studio-");
+    tempDirs.push(projectDir);
+
+    studio = await startStudioServer({
+      port: 0,
+      defaultProjectRoot: projectDir,
+      bootstrapToken: "proxy-test-token"
+    });
+
+    const unauth = await fetch(`${studio.url}/api/network/proxy/detect`);
+    expect(unauth.status).toBe(401);
+
+    const headers = {
+      Authorization: `Bearer ${studio.bootstrapToken}`,
+      "Content-Type": "application/json",
+      "X-Studio-Request": "1"
+    };
+    const detected = await fetch(`${studio.url}/api/network/proxy/detect`, { headers });
+    expect(detected.status).toBe(200);
+    const detectedBody = (await detected.json()) as { detected: boolean; proxyUrl?: string };
+    expect(typeof detectedBody.detected).toBe("boolean");
+
+    const listed = (await (await fetch(`${studio.url}/api/projects`, { headers })).json()) as {
+      projects: Array<{ id: string; relayProxyUrl?: string }>;
+    };
+    const projectId = listed.projects[0].id;
+    expect(listed.projects[0].relayProxyUrl).toBeUndefined();
+
+    const patched = await fetch(`${studio.url}/api/projects/${projectId}`, {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify({ relayProxyUrl: "127.0.0.1:7897" })
+    });
+    expect(patched.status).toBe(200);
+    expect(((await patched.json()) as { project: { relayProxyUrl?: string } }).project.relayProxyUrl).toBe(
+      "http://127.0.0.1:7897"
+    );
+
+    const cleared = await fetch(`${studio.url}/api/projects/${projectId}`, {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify({ relayProxyUrl: "" })
+    });
+    expect(cleared.status).toBe(200);
+    expect(((await cleared.json()) as { project: { relayProxyUrl?: string } }).project.relayProxyUrl).toBeUndefined();
   });
 });

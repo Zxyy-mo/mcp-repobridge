@@ -4,6 +4,8 @@
 
 Allow ChatGPT to hand off implementation work to local Codex without turning the MCP server into a direct host write/edit or host shell surface.
 
+For Web Gemini and additional local agents, see the [Studio-managed ACP worker](17-studio-agent-worker.md). Legacy `codex_task_create` still requires the standalone worker described here.
+
 ## Flow
 
 ```text

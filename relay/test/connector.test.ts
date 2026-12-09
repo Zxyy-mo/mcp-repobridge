@@ -8,7 +8,7 @@ function uniqueConnectorId(): string {
 }
 
 async function provision(connectorId: string, label?: string): Promise<{ pairingSecret: string; label: string | null; createdAt: string }> {
-  const response = await SELF.fetch(`http://relay.test/admin/connectors/${connectorId}`, {
+  const response = await SELF.fetch(`https://relay.test/admin/connectors/${connectorId}`, {
     method: "POST",
     headers: { Authorization: ADMIN, "content-type": "application/json" },
     body: label ? JSON.stringify({ label }) : undefined
@@ -19,12 +19,12 @@ async function provision(connectorId: string, label?: string): Promise<{ pairing
 
 describe("admin API", () => {
   it("rejects provisioning without an admin token", async () => {
-    const response = await SELF.fetch(`http://relay.test/admin/connectors/${uniqueConnectorId()}`, { method: "POST" });
+    const response = await SELF.fetch(`https://relay.test/admin/connectors/${uniqueConnectorId()}`, { method: "POST" });
     expect(response.status).toBe(401);
   });
 
   it("rejects an incorrect admin token", async () => {
-    const response = await SELF.fetch(`http://relay.test/admin/connectors/${uniqueConnectorId()}`, {
+    const response = await SELF.fetch(`https://relay.test/admin/connectors/${uniqueConnectorId()}`, {
       method: "POST",
       headers: { Authorization: "Bearer wrong-token" }
     });
@@ -41,7 +41,7 @@ describe("admin API", () => {
 
   it("rejects oversized or malformed connector bodies before changing state", async () => {
     const connectorId = uniqueConnectorId();
-    const url = `http://relay.test/admin/connectors/${connectorId}`;
+    const url = `https://relay.test/admin/connectors/${connectorId}`;
     const headers = { Authorization: ADMIN, "Content-Type": "application/json" };
     const oversized = JSON.stringify({ label: "é".repeat(8_192) });
 
@@ -59,7 +59,7 @@ describe("admin API", () => {
   it("refuses to provision the same connector twice", async () => {
     const connectorId = uniqueConnectorId();
     await provision(connectorId);
-    const response = await SELF.fetch(`http://relay.test/admin/connectors/${connectorId}`, {
+    const response = await SELF.fetch(`https://relay.test/admin/connectors/${connectorId}`, {
       method: "POST",
       headers: { Authorization: ADMIN }
     });
@@ -69,12 +69,13 @@ describe("admin API", () => {
   it("reports status for a provisioned connector", async () => {
     const connectorId = uniqueConnectorId();
     await provision(connectorId, "status-project");
-    const response = await SELF.fetch(`http://relay.test/admin/connectors/${connectorId}`, {
+    const response = await SELF.fetch(`https://relay.test/admin/connectors/${connectorId}`, {
       method: "GET",
       headers: { Authorization: ADMIN }
     });
     expect(response.status).toBe(200);
-    const body = await response.json<{ provisioned: boolean; label: string | null; runnerAttached: boolean }>();
+    const body = await response.json<{ provisioned: boolean; label: string | null; runnerAttached: boolean; supportsPlannedAuthModeChange: boolean }>();
+    expect(body.supportsPlannedAuthModeChange).toBe(true);
     expect(body.provisioned).toBe(true);
     expect(body.label).toBe("status-project");
     expect(body.runnerAttached).toBe(false);
@@ -83,7 +84,7 @@ describe("admin API", () => {
   it("rotates the pairing secret, invalidating the old one", async () => {
     const connectorId = uniqueConnectorId();
     const original = await provision(connectorId);
-    const rotateResponse = await SELF.fetch(`http://relay.test/admin/connectors/${connectorId}/rotate`, {
+    const rotateResponse = await SELF.fetch(`https://relay.test/admin/connectors/${connectorId}/rotate`, {
       method: "POST",
       headers: { Authorization: ADMIN }
     });
@@ -98,7 +99,7 @@ describe("admin API", () => {
   });
 
   it("404s rotate for a connector that was never provisioned", async () => {
-    const response = await SELF.fetch(`http://relay.test/admin/connectors/${uniqueConnectorId()}/rotate`, {
+    const response = await SELF.fetch(`https://relay.test/admin/connectors/${uniqueConnectorId()}/rotate`, {
       method: "POST",
       headers: { Authorization: ADMIN }
     });
@@ -108,13 +109,13 @@ describe("admin API", () => {
   it("revokes a connector so it can no longer be used", async () => {
     const connectorId = uniqueConnectorId();
     const provisioned = await provision(connectorId);
-    const revokeResponse = await SELF.fetch(`http://relay.test/admin/connectors/${connectorId}`, {
+    const revokeResponse = await SELF.fetch(`https://relay.test/admin/connectors/${connectorId}`, {
       method: "DELETE",
       headers: { Authorization: ADMIN }
     });
     expect(revokeResponse.status).toBe(204);
 
-    const statusResponse = await SELF.fetch(`http://relay.test/admin/connectors/${connectorId}`, {
+    const statusResponse = await SELF.fetch(`https://relay.test/admin/connectors/${connectorId}`, {
       method: "GET",
       headers: { Authorization: ADMIN }
     });
@@ -128,7 +129,7 @@ describe("admin API", () => {
   });
 
   it("rejects an invalid connector id shape", async () => {
-    const response = await SELF.fetch("http://relay.test/admin/connectors/not valid id!", {
+    const response = await SELF.fetch("https://relay.test/admin/connectors/not valid id!", {
       method: "POST",
       headers: { Authorization: ADMIN }
     });
@@ -296,7 +297,7 @@ describe("MCP proxy", () => {
     expect(second.status).toBe(101);
     await waitFor(() => firstClosed);
 
-    const status = await SELF.fetch(`http://relay.test/admin/connectors/${connectorId}`, {
+    const status = await SELF.fetch(`https://relay.test/admin/connectors/${connectorId}`, {
       headers: { Authorization: ADMIN }
     });
     expect((await status.json<{ runnerAttached: boolean }>()).runnerAttached).toBe(true);

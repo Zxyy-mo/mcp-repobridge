@@ -23,7 +23,7 @@ async function waitFor(predicate: () => boolean, timeoutMs = 3000): Promise<void
 }
 
 async function provision(connectorId: string): Promise<string> {
-  const response = await SELF.fetch(`http://relay.test/admin/connectors/${connectorId}`, {
+  const response = await SELF.fetch(`https://relay.test/admin/connectors/${connectorId}`, {
     method: "POST",
     headers: { Authorization: ADMIN }
   });
@@ -89,7 +89,7 @@ function reply(runner: Runner, id: string, options: { status?: number; headers?:
 const stubFor = (connectorId: string) => env.CONNECTOR.get(env.CONNECTOR.idFromName(connectorId));
 const mcp = (connectorId: string, init?: RequestInit) => SELF.fetch(`http://relay.test/mcp/${connectorId}`, init);
 const adminStatus = async (connectorId: string) =>
-  (await SELF.fetch(`http://relay.test/admin/connectors/${connectorId}`, { headers: { Authorization: ADMIN } })).json<{
+  (await SELF.fetch(`https://relay.test/admin/connectors/${connectorId}`, { headers: { Authorization: ADMIN } })).json<{
     runnerAttached: boolean;
     runner: { name: string; version: string } | null;
   }>();
@@ -155,7 +155,7 @@ describe("hibernation", () => {
     const runner = await attachWithHello(connectorId);
     await evictDurableObject(stubFor(connectorId));
 
-    const rotated = await SELF.fetch(`http://relay.test/admin/connectors/${connectorId}/rotate`, {
+    const rotated = await SELF.fetch(`https://relay.test/admin/connectors/${connectorId}/rotate`, {
       method: "POST",
       headers: { Authorization: ADMIN }
     });
@@ -212,7 +212,7 @@ describe("runner connection lifecycle", () => {
     const call = mcp(connectorId);
     await nextRequest(runner);
 
-    await SELF.fetch(`http://relay.test/admin/connectors/${connectorId}/rotate`, { method: "POST", headers: { Authorization: ADMIN } });
+    await SELF.fetch(`https://relay.test/admin/connectors/${connectorId}/rotate`, { method: "POST", headers: { Authorization: ADMIN } });
 
     expect((await call).status).toBe(502);
     await expectQuiescent(connectorId);

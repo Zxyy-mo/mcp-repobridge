@@ -1,13 +1,13 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs/promises";
-import os from "node:os";
+import { privateFixture } from "./helpers.js";
 import path from "node:path";
 import { expect, it } from "vitest";
 import { acquireProcessLock } from "../src/utils/processLock.js";
 
 it("serializes lock holders and releases the lock after a child exits", async () => {
-  const directory = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), "repobridge-process-lock-"));
+  const directory = await privateFixture("repobridge-process-lock-");
   const lockPath = path.join(directory, "example.sqlite");
   const child = spawn(process.execPath, ["--input-type=module", "-e", `
     import { DatabaseSync } from 'node:sqlite';

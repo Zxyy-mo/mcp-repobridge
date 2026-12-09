@@ -153,10 +153,17 @@ for supported installs and audit commands.
 Launch the strictly loopback-only (`127.0.0.1:8766`) Local Setup Studio to inspect a repository, pick a web-client preset (Gemini Web / AI Studio via independent third-party `MCP-SuperAssistant`, Gemini DevMode, or ChatGPT Remote MCP), choose a safety mode, export client configs, and monitor audit logs:
 
 ```bash
-npm ci && npm run build
-npm ci --prefix studio && npm run build:studio
-npm run ui
+# One-click launch (checks Node version, installs missing deps, builds backend + Studio if needed, then starts Studio)
+npm run up
+
+# Pass Studio options after npm's -- separator
+npm run up -- --port 8768 --no-open
 ```
+
+- **Windows**: double-click `start.cmd` or run `.\start.ps1`
+- **macOS / Linux**: run `./start.sh`
+- **Optional Cloudflare Worker Relay one-click deploy** (for Gemini DevMode / stable multi-project URLs): run `npm run relay:deploy` (see [docs/13-worker-relay.md](docs/13-worker-relay.md))
+- For a manual launch, install dependencies in both the root and Studio with `npm ci && npm ci --prefix studio`. Then run `npm run build:all && npm run ui`.
 
 For a step-by-step Chinese walkthrough from scratch, see [docs/14-快速上手与本地配置中心.md](docs/14-快速上手与本地配置中心.md).
 
@@ -429,6 +436,8 @@ Useful docs:
 - [docs/05-review-checklist.md](docs/05-review-checklist.md)
 - [docs/06-threat-model.md](docs/06-threat-model.md)
 - [docs/10-codex-handoff.md](docs/10-codex-handoff.md)
+- [Local agent handoff over ACP (feasibility study)](docs/16-local-agent-handoff-acp.md)
+- [Studio-managed agent worker: setup and Gemini acceptance](docs/17-studio-agent-worker.md)
 - [docs/11-linux-server-tunnel.md](docs/11-linux-server-tunnel.md)
 - [docs/13-worker-relay.md](docs/13-worker-relay.md)
 - [README.zh-CN.md](README.zh-CN.md)

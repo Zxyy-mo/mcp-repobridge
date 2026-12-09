@@ -12,9 +12,13 @@ import {
 import { writeWorkerHeartbeat } from "./workerHeartbeat.js";
 import { captureGitWorkspaceState, sha256File } from "../utils/workspaceRevision.js";
 import path from "node:path";
+import { proxyEnvOverride } from "../net/envProxy.js";
+import { runAcpTask } from "./acp.js";
 
 type ProcessNextOptions = {
   workerId?: string;
+  managed?: boolean;
+  signal?: AbortSignal;
 };
 
 type ProcessNextResult = {
@@ -34,22 +38,43 @@ type SpawnWithInputResult = {
 };
 
 const SENSITIVE_ENV_NAME_PATTERN = /(?:SECRET|TOKEN|KEY|CREDENTIAL|PASSWORD|AUTH)/i;
+const PROXY_ENV_KEYS = ["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"];
+
+export function buildWorkerChildEnv(
+  config: RuntimeConfig,
+  extraAllowedKeys: string[] = [],
+  sourceEnv: NodeJS.ProcessEnv = process.env
+): NodeJS.ProcessEnv {
+  const filtered = buildCodexWorkerEnv(
+    sourceEnv,
+    [...config.codexHandoff.allowedEnvKeys, ...PROXY_ENV_KEYS, ...extraAllowedKeys],
+    config.codexHandoff.allowedEnvPrefixes
+  );
+  if (!config.relay.proxyUrl) return filtered;
+  const overridden = proxyEnvOverride(config.relay.proxyUrl, filtered);
+  if (!overridden.NO_PROXY && !overridden.no_proxy) {
+    overridden.NO_PROXY = "127.0.0.1,localhost";
+  }
+  return overridden;
+}
 
 export async function processNextCodexTask(
   config: RuntimeConfig,
   options: ProcessNextOptions = {}
 ): Promise<ProcessNextResult> {
   const workerId = options.workerId ?? `codex-worker-${process.pid}`;
-  await writeWorkerHeartbeat(config, { workerId, pid: process.pid, status: "idle" });
-  const task = await claimNextCodexTask(config, { workerId, pid: process.pid });
+  await writeWorkerHeartbeat(config, { workerId, pid: process.pid, status: "idle", managed: options.managed });
+  if (options.signal?.aborted) return { processed: false };
+  const task = await claimNextCodexTask(config, { workerId, pid: process.pid, managed: options.managed });
   if (!task) return { processed: false };
 
-  await writeWorkerHeartbeat(config, { workerId, pid: process.pid, status: "running", taskId: task.id });
+  await writeWorkerHeartbeat(config, { workerId, pid: process.pid, status: "running", taskId: task.id, managed: options.managed });
   const heartbeatTimer = setInterval(() => {
     void writeWorkerHeartbeat(config, {
       workerId,
       pid: process.pid,
       status: "running",
+      managed: options.managed,
       taskId: task.id
     }).catch(() => undefined);
   }, config.codexHandoff.workerHeartbeatIntervalMs);
@@ -59,7 +84,8 @@ export async function processNextCodexTask(
     const contextDrift = await detectContextDrift(config, task);
     execution = contextDrift.length > 0 && config.codexHandoff.failOnContextDrift
       ? await contextDriftResult(config, task, contextDrift)
-      : await runCodexTask(config, task);
+      : task.providerId ? await runAcpTask(config, task, renderCodexTaskPrompt(task, config.workspace.root),
+        buildWorkerChildEnv(config, ["SystemRoot", "USERPROFILE", "APPDATA", "LOCALAPPDATA"]), options.signal) : await runCodexTask(config, task);
   } finally {
     clearInterval(heartbeatTimer);
   }
@@ -82,7 +108,7 @@ export async function processNextCodexTask(
     stdoutBytes: Buffer.byteLength(result.stdoutTail, "utf8"),
     stderrBytes: Buffer.byteLength(result.stderrTail, "utf8")
   });
-  await writeWorkerHeartbeat(config, { workerId, pid: process.pid, status: "idle" });
+  await writeWorkerHeartbeat(config, { workerId, pid: process.pid, status: "idle", managed: options.managed });
   return { processed: true, taskId: task.id, status };
 }
 
@@ -95,7 +121,8 @@ export function renderCodexTaskPrompt(task: CodexTask, workspaceRoot: string): s
     : "No specific files were provided.";
 
   return [
-    "You are Codex running as a local worker for a ChatGPT MCP handoff task.",
+    `You are ${task.providerId ?? "Codex"} running as a local worker for an MCP handoff task.`,
+    "This background task is non-interactive. Do not ask interactive questions. If a key requirement or architecture decision needs the user, end this turn with the options, trade-offs, and your recommendation in the final response.",
     "Work in the existing repository and current git branch. Do not push changes unless the task explicitly asks for it.",
     "Make the requested code changes, run the most relevant checks you can, and finish with a concise summary.",
     "",
@@ -140,11 +167,7 @@ async function runCodexTask(config: RuntimeConfig, task: CodexTask): Promise<Non
         cwd: config.workspace.root,
         timeoutMs: config.codexHandoff.taskTimeoutMs,
         maxOutputBytes: config.codexHandoff.maxResultBytes,
-        env: buildCodexWorkerEnv(
-          process.env,
-          config.codexHandoff.allowedEnvKeys,
-          config.codexHandoff.allowedEnvPrefixes
-        ),
+        env: buildWorkerChildEnv(config),
         cancellationPollIntervalMs: config.codexHandoff.cancellationPollIntervalMs,
         cancellationGraceMs: config.codexHandoff.cancellationGraceMs,
         shouldCancel: async () => Boolean((await readTaskCancellation(config, task.id)))
@@ -399,12 +422,13 @@ export function buildCodexWorkerEnv(
   allowedKeys: string[],
   allowedPrefixes: string[]
 ): NodeJS.ProcessEnv {
-  const allowedKeySet = new Set(allowedKeys);
+  const normalize = (key: string) => process.platform === "win32" ? key.toUpperCase() : key;
+  const allowedKeySet = new Set(allowedKeys.map(normalize));
   const result: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(source)) {
     if (value === undefined) continue;
     if (SENSITIVE_ENV_NAME_PATTERN.test(key)) continue;
-    if (allowedKeySet.has(key) || allowedPrefixes.some((prefix) => key.startsWith(prefix))) {
+    if (allowedKeySet.has(normalize(key)) || allowedPrefixes.some((prefix) => normalize(key).startsWith(normalize(prefix)))) {
       result[key] = value;
     }
   }

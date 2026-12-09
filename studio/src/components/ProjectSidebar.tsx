@@ -18,6 +18,7 @@ import { Button, StatusDot } from "./ui";
 
 export function ProjectSidebar({
   projects,
+  pendingCounts,
   selectedId,
   studioPort,
   version,
@@ -30,6 +31,7 @@ export function ProjectSidebar({
   onSignOut
 }: {
   projects: StudioProject[];
+  pendingCounts: Record<string, number>;
   selectedId: string | null;
   studioPort: number;
   version: string;
@@ -42,6 +44,7 @@ export function ProjectSidebar({
   onSignOut: () => void;
 }) {
   const runningCount = projects.filter((item) => item.status.running).length;
+  const pendingCount = projects.reduce((sum, p) => sum + (p.status.running ? pendingCounts[p.id] ?? 0 : 0), 0);
   const themeToggleLabel = resolvedTheme === "dark" ? "切换为浅色主题" : "切换为深色主题";
 
   return (
@@ -62,6 +65,7 @@ export function ProjectSidebar({
       <div className="flex h-8 shrink-0 items-center justify-between pl-4 pr-2">
         <h2 className="text-[11px] font-medium text-muted-foreground">
           我的项目 <span className="font-mono tabular-nums">{projects.length}</span>
+          {pendingCount > 0 && <span className="ml-2 text-status-danger">{pendingCount} 项待审批</span>}
         </h2>
         <Button
           variant="ghost"
@@ -118,6 +122,11 @@ export function ProjectSidebar({
                       >
                         {project.name}
                       </span>
+                      {running && pendingCounts[project.id] > 0 && (
+                        <span className="rounded-full bg-status-danger px-1.5 text-[10px] font-semibold text-white">
+                          {pendingCounts[project.id]}<span className="sr-only"> 项待审批</span>
+                        </span>
+                      )}
                       <span className="shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground">
                         :{project.port}
                       </span>
@@ -125,7 +134,10 @@ export function ProjectSidebar({
                     <span className="flex items-center gap-2 pl-3.5 pr-6 text-[11px] text-muted-foreground">
                       <span className="min-w-0 flex-1 truncate">{presetShortLabel(project.clientPreset)}</span>
                       {project.auditSummary.denied > 0 && (
-                        <span className="shrink-0 tabular-nums text-status-danger">
+                        <span
+                          className="shrink-0 tabular-nums text-status-danger"
+                          title={"安全审计中有 " + project.auditSummary.denied + " 次工具调用被安全策略拦截，与服务是否运行无关"}
+                        >
                           拦截 {project.auditSummary.denied}
                         </span>
                       )}
@@ -133,20 +145,21 @@ export function ProjectSidebar({
                     <span className="sr-only">{running ? "，运行中" : "，已停止"}</span>
                   </button>
 
-                  {projects.length > 1 && (
-                    <button
-                      type="button"
-                      aria-label={`从工作台移除 ${project.name}`}
-                      title="从工作台移除（不删除项目文件）"
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        onRemoveProject(project);
-                      }}
-                      className="absolute bottom-1 right-1.5 cursor-pointer rounded p-0.5 text-muted-foreground opacity-0 transition-opacity hover:bg-hover hover:text-destructive group-hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [@media(hover:none)]:opacity-100"
-                    >
-                      <Trash2 className="size-3" aria-hidden="true" />
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    aria-label={`从工作台移除 ${project.name}`}
+                    title="从工作台移除（不删除项目文件）"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      onRemoveProject(project);
+                    }}
+                    className={cn(
+                      "absolute bottom-1 right-1.5 cursor-pointer rounded p-0.5 text-muted-foreground transition-opacity hover:bg-hover hover:text-destructive focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [@media(hover:none)]:opacity-100",
+                      active ? "opacity-55 hover:opacity-100" : "opacity-0 group-hover:opacity-100"
+                    )}
+                  >
+                    <Trash2 className="size-3" aria-hidden="true" />
+                  </button>
                 </li>
               );
             })}

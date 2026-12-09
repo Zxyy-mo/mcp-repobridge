@@ -5,11 +5,15 @@
 // outbound traffic through standard env proxies while always keeping loopback
 // and NO_PROXY targets direct.
 
+import { execFile } from "node:child_process";
 import http from "node:http";
 import https from "node:https";
 import net from "node:net";
 import tls from "node:tls";
 import { Readable, type Duplex } from "node:stream";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 
 const PROXY_CONNECT_TIMEOUT_MS = 15_000;
 const MAX_REDIRECTS = 5;
@@ -78,6 +82,149 @@ export function shouldBypassProxy(targetUrl: URL, env: NodeJS.ProcessEnv = proce
     }
   }
   return false;
+}
+
+export type DetectedLocalProxy = {
+  detected: boolean;
+  proxyUrl?: string;
+  source?: "env" | "windows-system" | "macos-system";
+};
+
+export function normalizeRelayProxyUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new Error("Proxy URL cannot be empty.");
+  }
+  if (/[\r\n\0\s]/.test(trimmed)) {
+    throw new Error("Proxy URL must not contain whitespace or control characters.");
+  }
+  const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed);
+  const candidate = hasScheme ? trimmed : `http://${trimmed}`;
+  let parsed: URL;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    throw new Error(`Invalid proxy URL: ${raw}. Expected e.g. http://127.0.0.1:7890`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(
+      `Unsupported proxy protocol "${parsed.protocol}". Use an HTTP/HTTPS proxy URL (e.g. http://127.0.0.1:7890 or http://127.0.0.1:7897).`
+    );
+  }
+  if (!parsed.hostname) {
+    throw new Error(`Invalid proxy URL: ${raw}`);
+  }
+  if ((parsed.pathname && parsed.pathname !== "/") || parsed.search || parsed.hash) {
+    throw new Error("Proxy URL must not contain a path, query, or fragment (e.g. http://127.0.0.1:7890).");
+  }
+  return parsed.toString().replace(/\/$/, "");
+}
+
+export function proxyEnvOverride(
+  proxyUrl: string | undefined,
+  baseEnv: NodeJS.ProcessEnv = process.env
+): NodeJS.ProcessEnv {
+  const trimmed = proxyUrl?.trim();
+  if (!trimmed) return baseEnv;
+  const normalized = normalizeRelayProxyUrl(trimmed);
+  return {
+    ...baseEnv,
+    HTTP_PROXY: normalized,
+    HTTPS_PROXY: normalized,
+    http_proxy: normalized,
+    https_proxy: normalized
+  };
+}
+
+export function parseWindowsProxyServer(rawProxyServer: string): string | undefined {
+  const trimmed = rawProxyServer.trim();
+  if (!trimmed) return undefined;
+  const entries = trimmed.split(";").map((part) => part.trim()).filter(Boolean);
+  let fallback: string | undefined;
+  let httpCandidate: string | undefined;
+  let httpsCandidate: string | undefined;
+  for (const entry of entries) {
+    const eqIndex = entry.indexOf("=");
+    if (eqIndex < 0) {
+      fallback ??= entry;
+      continue;
+    }
+    const scheme = entry.slice(0, eqIndex).trim().toLowerCase();
+    const target = entry.slice(eqIndex + 1).trim();
+    if (!target) continue;
+    if (scheme === "https") httpsCandidate = target;
+    else if (scheme === "http") httpCandidate = target;
+  }
+  const chosen = httpsCandidate ?? httpCandidate ?? fallback;
+  if (!chosen) return undefined;
+  try {
+    return normalizeRelayProxyUrl(chosen);
+  } catch {
+    return undefined;
+  }
+}
+
+export async function detectLocalSystemProxy(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform
+): Promise<DetectedLocalProxy> {
+  for (const candidate of [env.HTTPS_PROXY, env.https_proxy, env.HTTP_PROXY, env.http_proxy]) {
+    if (!candidate?.trim()) continue;
+    try {
+      return {
+        detected: true,
+        proxyUrl: normalizeRelayProxyUrl(candidate),
+        source: "env"
+      };
+    } catch {
+      // Ignore malformed env vars and continue checking.
+    }
+  }
+
+  if (platform === "win32") {
+    try {
+      const { stdout } = await execFileAsync(
+        "reg.exe",
+        ["query", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"],
+        { timeout: 3000, windowsHide: true }
+      );
+      const enableMatch = /^\s*ProxyEnable\s+REG_DWORD\s+(0x[0-9a-f]+|\d+)/im.exec(stdout);
+      const enabled = enableMatch ? Number(enableMatch[1]) === 1 : false;
+      if (!enabled) return { detected: false };
+      const serverMatch = /^\s*ProxyServer\s+REG_SZ\s+(.+)$/im.exec(stdout);
+      const proxyUrl = serverMatch ? parseWindowsProxyServer(serverMatch[1]) : undefined;
+      return proxyUrl ? { detected: true, proxyUrl, source: "windows-system" } : { detected: false };
+    } catch {
+      return { detected: false };
+    }
+  }
+
+  if (platform === "darwin") {
+    try {
+      const { stdout } = await execFileAsync("scutil", ["--proxy"], { timeout: 3000 });
+      const readField = (key: string) => new RegExp(`^\\s*${key}\\s*:\\s*(.+)$`, "m").exec(stdout)?.[1]?.trim();
+      for (const [enableKey, hostKey, portKey] of [
+        ["HTTPSEnable", "HTTPSProxy", "HTTPSPort"],
+        ["HTTPEnable", "HTTPProxy", "HTTPPort"]
+      ] as const) {
+        if (readField(enableKey) === "1") {
+          const host = readField(hostKey);
+          const port = readField(portKey);
+          if (host && port) {
+            return {
+              detected: true,
+              proxyUrl: normalizeRelayProxyUrl(`http://${host}:${port}`),
+              source: "macos-system"
+            };
+          }
+        }
+      }
+    } catch {
+      return { detected: false };
+    }
+  }
+
+  return { detected: false };
 }
 
 export function resolveEnvProxyUrl(targetUrl: URL, env: NodeJS.ProcessEnv = process.env): URL | undefined {
@@ -354,7 +501,8 @@ function sendViaProxyOnce(
 
 export async function proxyAwareFetch(
   input: string | URL | Request,
-  init?: RequestInit
+  init?: RequestInit,
+  env: NodeJS.ProcessEnv = process.env
 ): Promise<Response> {
   const initialUrl =
     typeof input === "string"
@@ -363,7 +511,7 @@ export async function proxyAwareFetch(
         ? input
         : new URL(input.url);
 
-  const initialProxy = resolveEnvProxyUrl(initialUrl);
+  const initialProxy = resolveEnvProxyUrl(initialUrl, env);
   if (!initialProxy) {
     return fetch(input, init);
   }
@@ -381,7 +529,7 @@ export async function proxyAwareFetch(
   const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
 
   for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
-    const proxyUrl = resolveEnvProxyUrl(currentUrl);
+    const proxyUrl = resolveEnvProxyUrl(currentUrl, env);
     const response = proxyUrl
       ? await sendViaProxyOnce(currentUrl, proxyUrl, method, baseHeaders, bodyBuffer, signal)
       : await fetch(currentUrl, {

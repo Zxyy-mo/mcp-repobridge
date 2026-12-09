@@ -62,6 +62,7 @@ export function ConnectTab({
   busyAction,
   exportedInfo,
   relayBaseUrl,
+  relayProxyUrl,
   relayConnectorId,
   relayUrlApproved,
   onStart,
@@ -76,6 +77,7 @@ export function ConnectTab({
   busyAction: "start" | "stop" | "rotate" | "export" | null;
   exportedInfo: { filePath: string; proxyCommand: string } | null;
   relayBaseUrl: string;
+  relayProxyUrl: string;
   relayConnectorId: string;
   relayUrlApproved: boolean;
   onStart: () => void;
@@ -156,6 +158,7 @@ export function ConnectTab({
       fetchRelayOAuthStatusApi({
         projectRoot: project.projectRoot,
         relayBaseUrl: effectiveRelayBaseUrl,
+        relayProxyUrl: relayProxyUrl.trim() || undefined,
         relayConnectorId: effectiveConnectorId || undefined,
         relayAdminToken: oauthAdminToken.trim(),
         approveRelayBaseUrl: relayUrlApproved
@@ -172,6 +175,7 @@ export function ConnectTab({
       createRelayStaticOAuthClientApi({
         projectRoot: project.projectRoot,
         relayBaseUrl: effectiveRelayBaseUrl,
+        relayProxyUrl: relayProxyUrl.trim() || undefined,
         relayConnectorId: effectiveConnectorId || undefined,
         relayAdminToken: oauthAdminToken.trim(),
         approveRelayBaseUrl: relayUrlApproved,
@@ -184,6 +188,7 @@ export function ConnectTab({
       const refreshed = await fetchRelayOAuthStatusApi({
         projectRoot: project.projectRoot,
         relayBaseUrl: effectiveRelayBaseUrl,
+        relayProxyUrl: relayProxyUrl.trim() || undefined,
         relayConnectorId: effectiveConnectorId || undefined,
         relayAdminToken: oauthAdminToken.trim(),
         approveRelayBaseUrl: relayUrlApproved
@@ -197,6 +202,7 @@ export function ConnectTab({
       deleteRelayStaticOAuthClientApi({
         projectRoot: project.projectRoot,
         relayBaseUrl: effectiveRelayBaseUrl,
+        relayProxyUrl: relayProxyUrl.trim() || undefined,
         relayConnectorId: effectiveConnectorId || undefined,
         relayAdminToken: oauthAdminToken.trim(),
         approveRelayBaseUrl: relayUrlApproved
@@ -208,6 +214,7 @@ export function ConnectTab({
       const refreshed = await fetchRelayOAuthStatusApi({
         projectRoot: project.projectRoot,
         relayBaseUrl: effectiveRelayBaseUrl,
+        relayProxyUrl: relayProxyUrl.trim() || undefined,
         relayConnectorId: effectiveConnectorId || undefined,
         relayAdminToken: oauthAdminToken.trim(),
         approveRelayBaseUrl: relayUrlApproved
@@ -221,6 +228,7 @@ export function ConnectTab({
       revokeRelayOAuthGrantApi({
         projectRoot: project.projectRoot,
         relayBaseUrl: effectiveRelayBaseUrl,
+        relayProxyUrl: relayProxyUrl.trim() || undefined,
         relayConnectorId: effectiveConnectorId || undefined,
         relayAdminToken: oauthAdminToken.trim(),
         approveRelayBaseUrl: relayUrlApproved,
@@ -232,6 +240,7 @@ export function ConnectTab({
       const refreshed = await fetchRelayOAuthStatusApi({
         projectRoot: project.projectRoot,
         relayBaseUrl: effectiveRelayBaseUrl,
+        relayProxyUrl: relayProxyUrl.trim() || undefined,
         relayConnectorId: effectiveConnectorId || undefined,
         relayAdminToken: oauthAdminToken.trim(),
         approveRelayBaseUrl: relayUrlApproved
@@ -519,8 +528,8 @@ export function ConnectTab({
                       （Worker 会自动通过 RFC 9728 / 8414 / 7591 完成动态客户端注册）。
                     </li>
                     <li>
-                      点击 <strong>Next</strong> 后，在弹出的 Worker 授权页输入你的{" "}
-                      <code className="font-mono">RELAY_ADMIN_TOKEN</code> 点击同意即可完成持久绑定（支持 Web 与移动端，刷新 Token 不掉绑）。
+                      点击 <strong>Next</strong>，确认授权页域名是你自己的 Worker，再输入 Relay 授权密码{" "}
+                      （<code className="font-mono">RELAY_ADMIN_PASSWORD</code>）并同意。仅未设置独立密码的旧部署才使用管理员 Token。
                     </li>
                   </ol>
                 </div>

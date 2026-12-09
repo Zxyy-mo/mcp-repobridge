@@ -34,15 +34,16 @@ export function Login({ onSuccess }: { onSuccess: () => void }) {
             <Lock className="h-5 w-5" />
           </div>
           <CardTitle>MCP RepoBridge Relay</CardTitle>
-          <CardDescription>Sign in with the relay admin password to manage connectors.</CardDescription>
+          <CardDescription>Use the password configured for browser access. Scripts use RELAY_ADMIN_TOKEN.</CardDescription>
         </CardHeader>
         <CardContent>
           <form onSubmit={submit} className="flex flex-col gap-4">
             <div className="flex flex-col gap-2">
-              <Label htmlFor="password">Admin token</Label>
+              <Label htmlFor="password">Relay admin password</Label>
               <Input
                 id="password"
                 type="password"
+                placeholder="Enter your relay admin password"
                 autoComplete="current-password"
                 autoFocus
                 value={password}

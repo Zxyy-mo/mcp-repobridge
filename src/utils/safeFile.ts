@@ -1,6 +1,7 @@
 import { constants, lstatSync, type Stats } from "node:fs";
 import fs, { type FileHandle } from "node:fs/promises";
 import path from "node:path";
+import { windowsDirectory, windowsOpen, windowsSafeFile } from "./windowsFiles.js";
 
 // Darwin's fcntl.h defines this flag, which rejects symlinks in every segment.
 const DARWIN_O_NOFOLLOW_ANY = 0x20000000;
@@ -45,6 +46,7 @@ function checkRegularFile(stat: Stats, options: FilePathOptions): void {
 }
 
 export function isSafeRegularFilePath(filePath: string, options: FilePathOptions = {}): boolean {
+  if (process.platform === "win32") return windowsSafeFile(absolutePath(filePath, options), options);
   if (process.platform !== "darwin" && process.platform !== "linux") return false;
   try {
     const { anchor, segments } = pathSegments(absolutePath(filePath, options));
@@ -114,11 +116,13 @@ async function withDirectory<T>(
 }
 
 export async function ensureSafeDirectory(directory: string, options: DirectoryOptions = {}): Promise<void> {
+  if (process.platform === "win32") return windowsDirectory(absolutePath(directory, options), true, !!options.privateOwner);
   await withDirectory(absolutePath(directory, options), true, options, async () => undefined);
 }
 
 export async function openRegularFile(filePath: string, options: OpenOptions = {}): Promise<FileHandle> {
   const target = absolutePath(filePath, options);
+  if (process.platform === "win32") return windowsOpen(target, options);
   const flags = options.flags ?? constants.O_RDONLY;
   const noFollow = process.platform === "darwin" ? DARWIN_O_NOFOLLOW_ANY : constants.O_NOFOLLOW;
   return withDirectory(path.dirname(target), options.createParents ?? false, options, async (parent) => {

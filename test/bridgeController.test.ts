@@ -1,8 +1,9 @@
 import fs from "node:fs/promises";
-import os from "node:os";
+import { privateFixture } from "./helpers.js";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { inspectEnvironment, startBridge } from "../src/control/bridgeController.js";
+import { getBridgeStatus, inspectEnvironment, restartBridge, rotateBridge, startBridge, stopBridge, writePrivateFileAtomic } from "../src/control/bridgeController.js";
+import * as transport from "../src/net/envProxy.js";
 
 describe("bridge controller lifecycle and metadata", () => {
   let scratch: string;
@@ -10,16 +11,54 @@ describe("bridge controller lifecycle and metadata", () => {
   let stateDir: string;
 
   beforeEach(async () => {
-    scratch = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), "repobridge-controller-"));
+    scratch = await privateFixture("repobridge-controller-");
     projectRoot = path.join(scratch, "project");
     stateDir = path.join(scratch, "state");
     await Promise.all([fs.mkdir(projectRoot), fs.mkdir(stateDir, { mode: 0o700 })]);
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     vi.unstubAllEnvs();
     await fs.rm(scratch, { recursive: true, force: true });
   });
+
+  it("rejects unexpected provision and rotate credentials before changing files or stopping the runtime", async () => {
+    const options = { projectRoot, stateDir, port: 0 };
+    const original = await startBridge(options);
+    try {
+      const admin = vi.spyOn(transport, "proxyAwareFetch");
+      const relay = { ...options, tunnel: "worker-relay", relayBaseUrl: "https://relay.example",
+        trustedRelayBaseUrls: ["https://relay.example"], relayAdminToken: "fixture", restartIfRunning: true };
+      const pairingPath = path.join(stateDir, "relay-state.json");
+      const statePath = path.join(stateDir, "bridge-state.json");
+      const configBefore = await fs.readFile(original.configPath, "utf8");
+      const before = await fs.readFile(statePath, "utf8");
+      for (const [mode, authMode, authGeneration] of [
+        ["bearer", "oauth", "gen"], ["oauth", "bearer", "gen"], ["oauth", undefined, "gen"],
+        ["oauth", "oauth", undefined], ["oauth", "oauth", " "]
+      ] as const) {
+        admin.mockResolvedValueOnce(Response.json({ authMode, authGeneration, pairingSecret: "unexpected" }));
+        await expect(restartBridge({ ...relay, relayAuthMode: mode })).rejects.toThrow(/authMode|authGeneration/);
+        await expect(fs.stat(pairingPath)).rejects.toMatchObject({ code: "ENOENT" });
+        expect(await fs.readFile(statePath, "utf8")).toBe(before);
+      }
+      const saved = { connectorId: "test", relayBaseUrl: relay.relayBaseUrl, pairingSecret: "original", authMode: "oauth",
+        authGeneration: "pinned", authorizedCapabilities: ["read", "sandbox-exec"] };
+      await writePrivateFileAtomic(stateDir, "relay-state.json", JSON.stringify(saved));
+      await writePrivateFileAtomic(stateDir, "bridge-state.json", JSON.stringify({ ...original,
+        tunnel: { mode: "worker-relay", connectorId: saved.connectorId, relayBaseUrl: relay.relayBaseUrl } }));
+      for (const [authMode, authGeneration] of [["bearer", "pinned"], ["oauth", "different"], ["oauth", null]]) {
+        admin.mockResolvedValueOnce(Response.json({ authMode, authGeneration, pairingSecret: "unexpected" }));
+        await expect(rotateBridge(relay)).rejects.toThrow(/authMode|authGeneration/);
+        expect(JSON.parse(await fs.readFile(pairingPath, "utf8"))).toEqual(saved);
+      }
+      expect(await fs.readFile(original.configPath, "utf8")).toBe(configBefore);
+      expect(await getBridgeStatus(options)).toMatchObject({ running: true, runtimePid: original.runtime.pid });
+    } finally {
+      await stopBridge(options);
+    }
+  }, 30_000);
 
   it("accepts a linked worktree with matching metadata", async () => {
     const mainGit = path.join(scratch, "main", ".git");
@@ -68,9 +107,11 @@ describe("bridge controller lifecycle and metadata", () => {
     vi.stubEnv("PATH", `${scratch}${path.delimiter}${process.env.PATH ?? ""}`);
 
     try {
-      await expect(startBridge({ projectRoot, stateDir, runtime, tunnel: "cloudflare", port: 18765 }))
+      // Windows cannot execute the POSIX shebang tunnel fixture.
+      const withTunnel = process.platform !== "win32";
+      await expect(startBridge({ projectRoot, stateDir, runtime, tunnel: withTunnel ? "cloudflare" : "none", port: 18765 }))
         .rejects.toThrow(/refusing to overwrite.*bridge-state\.json/i);
-      for (const file of [runtimePidPath, tunnelPidPath]) {
+      for (const file of withTunnel ? [runtimePidPath, tunnelPidPath] : [runtimePidPath]) {
         const pid = Number(await fs.readFile(file, "utf8"));
         expect(() => process.kill(pid, 0)).toThrow(/ESRCH/);
       }

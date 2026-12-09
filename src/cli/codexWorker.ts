@@ -1,10 +1,12 @@
 #!/usr/bin/env node
 import { loadConfig } from "../config/config.js";
 import { processNextCodexTask } from "../codexHandoff/worker.js";
+import { setTimeout as delay } from "node:timers/promises";
 
 type CliOptions = {
   config?: string;
   once: boolean;
+  managed?: boolean;
   workerId?: string;
   pollIntervalMs?: number;
 };
@@ -17,14 +19,32 @@ async function main(): Promise<void> {
   }
 
   const config = await loadConfig(options.config);
+  const stop = new AbortController();
+  if (options.managed) {
+    if (!process.connected || config.safetyMode !== "sandbox-plus-handoff" || !config.codexHandoff.enabled) {
+      throw new Error("Managed worker requires IPC from an enabled project runtime");
+    }
+    process.once("disconnect", () => stop.abort());
+    process.once("SIGTERM", () => stop.abort());
+  }
   const pollIntervalMs = options.pollIntervalMs ?? config.codexHandoff.workerPollIntervalMs;
 
-  while (true) {
-    const result = await processNextCodexTask(config, { workerId: options.workerId });
-    process.stdout.write(`${JSON.stringify({ timestamp: new Date().toISOString(), ...result })}\n`);
-    if (options.once) return;
-    if (!result.processed) {
-      await sleep(pollIntervalMs);
+  while (!stop.signal.aborted) {
+    let processed = false;
+    try {
+      const result = await processNextCodexTask(config, { workerId: options.managed ? `studio-worker-${process.pid}` : options.workerId,
+        managed: options.managed, signal: stop.signal });
+      processed = result.processed;
+      process.stdout.write(`${JSON.stringify({ timestamp: new Date().toISOString(), ...result })}\n`);
+      if (options.once) return;
+    } catch (error) {
+      if (options.once || stop.signal.aborted) throw error;
+      process.stderr.write(`Worker poll error (will retry): ${error instanceof Error ? error.message : String(error)}\n`);
+    }
+    if (!processed && !stop.signal.aborted) {
+      await delay(pollIntervalMs, undefined, { signal: stop.signal }).catch(error => {
+        if (!stop.signal.aborted) throw error;
+      });
     }
   }
 }
@@ -36,6 +56,7 @@ function parseArgs(args: string[]): CliOptions {
   const options: CliOptions = { once: false };
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index];
+    if (arg === "--managed") { options.managed = true; continue; }
     if (arg === "--once") {
       options.once = true;
       continue;
@@ -87,10 +108,6 @@ function printUsage(): void {
 
 The worker claims queued codex_task_create jobs and runs the configured Codex command locally.
 `);
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 main().catch((error) => {

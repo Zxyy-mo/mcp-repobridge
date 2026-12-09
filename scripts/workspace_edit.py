@@ -74,10 +74,12 @@ def alias(name):
 
 
 class Workspace:
-    def __init__(self, root, blocked_dirs, blocked_files):
+    def __init__(self, root, blocked_dirs, blocked_files, env_file_names):
         self.path = root
         self.blocked_dirs = set(blocked_dirs)
         self.blocked_files = set(blocked_files)
+        self.env_file_names = tuple(env_file_names)
+        self.env_prefixes = tuple(base + "." for base in env_file_names)
         self.fd = os.open(os.sep, DIR_FLAGS)
         try:
             for segment in root.split(os.sep)[1:]:
@@ -102,14 +104,14 @@ class Workspace:
             raise EditError("EDIT_PATH_DENIED", "Expected a portable workspace relative path")
         for index, part in enumerate(parts):
             name = alias(part)
-            if name in self.blocked_dirs or name.startswith((".env.", TEMP_PREFIX)) or name == ".env":
+            if name in self.blocked_dirs or name in self.env_file_names or name.startswith(self.env_prefixes) or name.startswith(TEMP_PREFIX):
                 raise EditError("EDIT_PATH_DENIED", "Protected workspace path", relative)
             if not directory and index == len(parts) - 1 and name in self.blocked_files:
                 raise EditError("EDIT_PATH_DENIED", "Protected workspace file", relative)
         return parts
 
     def check_root(self):
-        current = Workspace(self.path, (), ())
+        current = Workspace(self.path, (), (), ())
         try:
             if current.identity != self.identity or current.mount != self.mount:
                 raise EditError("EDIT_ROOT_CHANGED", "The authorized workspace directory changed")
@@ -547,7 +549,7 @@ def scan_outputs(snapshot, paths, previous=None):
 
 
 def output_operations(workspace, request):
-    snapshot = Workspace(request["snapshot"], workspace.blocked_dirs, workspace.blocked_files)
+    snapshot = Workspace(request["snapshot"], workspace.blocked_dirs, workspace.blocked_files, workspace.env_file_names)
     try:
         initial = request["baseline"]
         deleted = dict(initial)
@@ -563,7 +565,7 @@ def output_operations(workspace, request):
 
 
 def run(request):
-    workspace = Workspace(request["root"], request["blockedDirs"], request["blockedFiles"])
+    workspace = Workspace(request["root"], request["blockedDirs"], request["blockedFiles"], request["envFileNames"])
     try:
         if tuple(map(int, request["identity"])) != workspace.identity:
             raise EditError("EDIT_ROOT_CHANGED", "The authorized workspace directory changed")
@@ -580,7 +582,7 @@ def run(request):
                     copy_snapshot(workspace, request)
                     if not request["paths"]:
                         return {"baseline": {}}
-                    snapshot = Workspace(request["snapshot"], workspace.blocked_dirs, workspace.blocked_files)
+                    snapshot = Workspace(request["snapshot"], workspace.blocked_dirs, workspace.blocked_files, workspace.env_file_names)
                     try:
                         return {"baseline": scan_outputs(snapshot, request["paths"])}
                     finally:

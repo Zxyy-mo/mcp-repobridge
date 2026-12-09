@@ -10,6 +10,7 @@ export type WorkerHeartbeat = {
   workerId: string;
   pid?: number;
   status: "idle" | "running";
+  managed?: boolean;
   taskId?: string;
   startedAt: string;
   lastSeenAt: string;
@@ -19,7 +20,7 @@ const workerStartedAt = new Map<string, string>();
 
 export async function writeWorkerHeartbeat(
   config: RuntimeConfig,
-  input: { workerId: string; pid?: number; status: "idle" | "running"; taskId?: string }
+  input: { workerId: string; pid?: number; status: "idle" | "running"; taskId?: string; managed?: boolean }
 ): Promise<WorkerHeartbeat> {
   ensureHandoffEnabled(config);
   if (!input.workerId.trim() || Buffer.byteLength(input.workerId, "utf8") > 300) {
@@ -32,6 +33,7 @@ export async function writeWorkerHeartbeat(
     workerId: input.workerId,
     pid: input.pid,
     status: input.status,
+    managed: input.managed,
     taskId: input.taskId,
     startedAt: workerStartedAt.get(input.workerId) ?? now,
     lastSeenAt: now
@@ -68,6 +70,7 @@ export async function listWorkerHeartbeats(config: RuntimeConfig): Promise<{
         workerId: heartbeat.workerId,
         pid: typeof heartbeat.pid === "number" ? heartbeat.pid : undefined,
         status: heartbeat.status,
+        managed: heartbeat.managed === true,
         taskId: typeof heartbeat.taskId === "string" ? heartbeat.taskId : undefined,
         startedAt: heartbeat.startedAt,
         lastSeenAt: heartbeat.lastSeenAt,

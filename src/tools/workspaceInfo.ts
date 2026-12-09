@@ -63,6 +63,7 @@ export async function workspaceInfoTool(config: RuntimeConfig) {
     },
     codexHandoff: {
       enabled: config.codexHandoff.enabled,
+      providers: config.safetyMode === "sandbox-plus-handoff" && config.codexHandoff.enabled ? Object.keys(config.codexHandoff.agents ?? {}) : [],
       queuePath: config.codexHandoff.queuePath,
       maxPromptBytes: config.codexHandoff.maxPromptBytes,
       maxResultBytes: config.codexHandoff.maxResultBytes,

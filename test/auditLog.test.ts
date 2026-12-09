@@ -1,6 +1,5 @@
 import { execFile as execFileCallback } from "node:child_process";
 import fs from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -9,7 +8,7 @@ import { resolveAuditLogPath, writeAudit } from "../src/audit/auditLog.js";
 import { registeredToolNamesForConfig, registerSecureTools } from "../src/server/mcpServer.js";
 import { auditLogTailTool, readAuditLogTail } from "../src/tools/auditLogTail.js";
 import { openRegularFile } from "../src/utils/safeFile.js";
-import { testConfig } from "./helpers.js";
+import { privateFixture, testConfig } from "./helpers.js";
 
 const execFile = promisify(execFileCallback);
 const fixtures: string[] = [];
@@ -21,7 +20,7 @@ afterEach(async () => {
 });
 
 async function makeFixture() {
-  const parent = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "repobridge-audit-")));
+  const parent = await privateFixture("repobridge-audit-");
   fixtures.push(parent);
   const root = path.join(parent, "workspace");
   const state = path.join(parent, "service-state");
@@ -42,11 +41,11 @@ describe("trusted audit log", () => {
     await fs.symlink(root, alias);
     const config = testConfig(root);
     const expected = resolveAuditLogPath(config);
-    expect(expected).toEqual(expect.stringMatching(/projects\/[a-f0-9]{64}\/audit\.log$/));
-    expect(path.relative(state, expected!)).toMatch(/^projects\//);
+    expect(expected).toEqual(expect.stringMatching(/projects[\\/][a-f0-9]{64}[\\/]audit\.log$/));
+    expect(path.relative(state, expected!)).toMatch(/^projects[\\/]/);
     expect(resolveAuditLogPath(testConfig(alias))).toBe(expected);
     await writeAudit(config, record);
-    expect((await fs.stat(expected!)).mode & 0o777).toBe(0o600);
+    if (process.platform !== "win32") expect((await fs.stat(expected!)).mode & 0o777).toBe(0o600);
     expect((await readAuditLogTail(config, 1)).records).toEqual([record]);
     expect(await fs.readdir(root)).toEqual([]);
   });
@@ -86,11 +85,16 @@ describe("trusted audit log", () => {
     await fs.symlink(sensitive, leafLink);
     await fs.symlink(parent, ancestorLink);
     await fs.link(sensitive, hardLink);
-    await execFile("mkfifo", [fifo]);
+    if (process.platform !== "win32") await execFile("mkfifo", [fifo]);
     await fs.writeFile(publicLog, contents, { mode: 0o644 });
     await fs.mkdir(writableDirectory);
     await fs.chmod(writableDirectory, 0o777);
-    for (const filePath of [leafLink, path.join(ancestorLink, path.basename(sensitive)), hardLink, state, fifo, publicLog, path.join(writableDirectory, "audit.log")]) {
+    if (process.platform === "win32") {
+      await execFile("icacls.exe", [publicLog, "/grant", "*S-1-1-0:R"]);
+      await execFile("icacls.exe", [writableDirectory, "/grant", "*S-1-1-0:M"]);
+    }
+    for (const filePath of [leafLink, path.join(ancestorLink, path.basename(sensitive)), hardLink, state,
+      ...(process.platform !== "win32" ? [fifo] : []), publicLog, path.join(writableDirectory, "audit.log")]) {
       const config = testConfig(root, { audit: { path: filePath } });
       expect(resolveAuditLogPath(config)).toBeUndefined();
       expect(registeredToolNamesForConfig(config)).not.toContain("audit_log_tail");
