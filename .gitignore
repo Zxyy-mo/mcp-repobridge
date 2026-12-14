@@ -2,3 +2,10 @@ node_modules/
 dist/
 .secure-mcp/
 .DS_Store
+/tts/
+.env
+.env.*
+.dev.vars
+.dev.vars.*
+!.env.example
+!.dev.vars.example

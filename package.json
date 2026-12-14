@@ -1,5 +1,6 @@
 {
   "name": "mcp-repobridge",
+  "description": "RepoSpace is an MCP server for local code search. Let Gemini and other AI clients read uncommitted changes with read-only access by default.",
   "version": "0.4.0",
   "license": "Apache-2.0",
   "type": "module",

@@ -1,4 +1,7 @@
-# Architecture
+# RepoSpace runtime implementation
+
+For a diagram of the local server, Studio, optional relay and execution paths,
+see the [architecture overview](architecture.md) or [中文架构图](architecture.zh-CN.md).
 
 ## High-level flow
 
@@ -7,7 +10,7 @@ ChatGPT / MCP Client
         |
         | MCP request
         v
-Secure MCP Runtime
+RepoSpace runtime
         |
         |-- read/list/grep/find/batch --> Host filesystem, read-only, workspace restricted
         |
@@ -17,7 +20,8 @@ Secure MCP Runtime
         |
         |-- optional document Skills / trusted host stdio MCP processes
         |
-        |-- optional durable queue --> Local Codex worker
+        |-- optional direct edits --> workspace_edit
+        |-- optional durable queue --> local agent worker (agy, Claude Code, Codex)
 ```
 
 ## Components
@@ -62,6 +66,17 @@ opaque continuation cursors so a cursor cannot be reused with different input.
 
 ### Sandbox Layer
 
+To run sandbox commands, build the default image from the RepoSpace root with
+Docker running.
+
+```bash
+docker build -f docker/Dockerfile.sandbox -t secure-mcp-sandbox:latest docker
+```
+
+For other toolchains, select a trusted image using `sandbox.image` in your
+[local configuration](../examples/config.example.json). Pure file reads do
+not require a sandbox image.
+
 Responsible for Docker lifecycle and execution.
 
 Must not allow the model to choose Docker CLI flags.
@@ -78,10 +93,11 @@ Trusted config controls:
 - tmpfs
 
 The configured host workspace is never mounted in the final sandbox. On start,
-RepoBridge creates a managed temporary copy, applies the same secret-like path
-policy used by host file tools, and mounts that copy read-write. Sandbox writes
-are therefore useful for builds and checks but cannot modify the host workspace;
-the copy is deleted when the sandbox stops. Legacy `defaultMountMode` remains
+RepoSpace creates a managed temporary copy, applies the same secret-like path
+policy used by host file tools, and mounts that copy read-write. By default,
+sandbox writes stay in the copy until the sandbox stops. In Direct Workspace
+Edit mode, the runtime can explicitly publish selected outputs to the host
+through `persistPaths`. Legacy `defaultMountMode` remains
 `ro` for configuration compatibility and `rw` is rejected.
 
 The image field is the extension point for language-specific sandboxes. The
@@ -96,6 +112,9 @@ prebuilt image, or the optional local Codex handoff workflow rather than direct
 MCP execution.
 
 ### Audit Layer
+
+Strict Read-Only disables the audit log. Direct Workspace Edit always enables
+it. For other modes, logging follows the project configuration.
 
 Records:
 
